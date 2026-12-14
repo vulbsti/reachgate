@@ -67,8 +67,9 @@ function formatStepDescriptor(step) {
     const res = step.resource && step.resource !== '*' ? ` [${step.resource}]` : '';
     return `${step.task}()${step.seq != null ? `#${step.seq}` : ''}${res} ${step.label}`;
   }
+  const who = step.task ? `${step.task}() ` : '';
   const res = step.resource && step.resource !== '*' ? `[${step.resource}] ` : '';
-  return `${res}${step.label}${step.seq != null ? `#${step.seq}` : ''}=${step.option}`;
+  return `${who}${res}${step.label}${step.seq != null ? `#${step.seq}` : ''}=${step.option}`;
 }
 
 function formatCandidate(c) {
@@ -76,8 +77,9 @@ function formatCandidate(c) {
   return `${c.task}()#${c.seq}${res} ${c.label}`;
 }
 
-export function buildSchedule({ seed = 1, captureGlobals = false, steps = null, choices = null, excludedTasks = [], expectedError = null }) {
+export function buildSchedule({ seed = 1, captureGlobals = false, steps = null, choices = null, excludedTasks = [], expectedError = null, check = null }) {
   const out = { seed };
+  if (check) out.check = check;
   if (captureGlobals) out.captureGlobals = true;
   if (steps) out.steps = steps;
   if (choices) out.choices = choices;
@@ -88,12 +90,14 @@ export function buildSchedule({ seed = 1, captureGlobals = false, steps = null, 
 
 /**
  * Single shared completeness evaluator used by exploreSchedules and direct verify() replay.
- * Any unmeasured gap (diverged replay, uncontrolled wait, budget cap, unsettled call,
- * 0-yield sim.concurrent block, or non-deterministic failure) yields INCOMPLETE, never PASS.
+ * Any unmeasured gap (diverged replay, mismatched failure error, uncontrolled wait, budget cap,
+ * unsettled call in a passing run, 0-yield sim.concurrent block, or non-deterministic failure)
+ * yields INCOMPLETE, never PASS.
  */
 export function collectCompletenessGaps({
   failure = null,
   divergedError = null,
+  errorMismatch = null,
   uncontrolledWaitError = null,
   stoppedBy = null,
   maxSchedules = null,
@@ -101,6 +105,9 @@ export function collectCompletenessGaps({
   neverSettledCalls = [],
   uncontrolledConcurrentBlocks = [],
 } = {}) {
+  if (errorMismatch) {
+    return [`different failure occurred: expected "${errorMismatch.expected}", got "${errorMismatch.actual}"`];
+  }
   if (failure && !failure.reproducible) {
     return ['non-deterministic failure: replaying the exact same schedule did not reproduce the same error and trace'];
   }
@@ -151,18 +158,20 @@ function matchSemanticStep(ctx, step, stepNumber) {
     if (matches.length > 1) {
       const offered = ctx.candidates.map(formatCandidate);
       throw new ReplayDivergedError(
-        `Replay diverged at decision ${stepNumber}: "${formatStepDescriptor(step)}" is ambiguous (${matches.length} identical candidates offered)`,
+        `Replay diverged at decision ${stepNumber}: "${formatStepDescriptor(step)}" is ambiguous (${matches.length} identical candidates offered; pass { key: (...) => ... } to sim.fn/sim.fetch to disambiguate)`,
         { step: stepNumber, expected: formatStepDescriptor(step), offered },
       );
     }
     return matches[0];
   }
+  const taskMismatch = step.task != null && ctx.task != null && ctx.task !== step.task;
   const resourceMismatch = step.resource != null && ctx.resource != null && ctx.resource !== step.resource;
   const seqMismatch = step.seq != null && ctx.seq != null && ctx.seq !== step.seq;
-  if (ctx.label !== step.label || resourceMismatch || seqMismatch) {
+  if (ctx.label !== step.label || taskMismatch || resourceMismatch || seqMismatch) {
+    const gotWho = ctx.task ? `${ctx.task}() ` : '';
     const gotRes = ctx.resource ? `[${ctx.resource}] ` : '';
     throw new ReplayDivergedError(
-      `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${gotRes}${ctx.label}${ctx.seq != null ? `#${ctx.seq}` : ''}`,
+      `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${gotWho}${gotRes}${ctx.label}${ctx.seq != null ? `#${ctx.seq}` : ''}`,
       { step: stepNumber, expected: formatStepDescriptor(step), offered: ctx.options.map((o) => `${ctx.label}=${o}`) },
     );
   }
@@ -266,6 +275,7 @@ export async function replaySchedule(fn, schedule, options = {}) {
     decisions,
     schedule: buildSchedule({
       seed: effectiveSeed,
+      check: schedule.check ?? null,
       captureGlobals: effectiveCaptureGlobals,
       steps: recordedSteps,
       choices: decisions.map((d) => d.picked),
@@ -384,8 +394,7 @@ export async function exploreSchedules(fn, userOptions = {}) {
   const sequenceObservations = new Map();
   const expectedOutcomes = new Set(opts.expectOutcomes ?? []);
   const excludedTasks = new Set(opts.excludedTasks ?? []);
-  const everSettledCallKeys = new Set();
-  const everUnsettledCalls = new Map(); // callKey -> human label
+  const unsettledCallsInPassingRuns = new Set(); // per-run: any passing run leaving a call unsettled is a completeness gap
   const everYieldedBlocks = new Set();
   const everZeroYieldBlocks = new Map(); // blockId -> taskNames[]
 
@@ -457,8 +466,9 @@ export async function exploreSchedules(fn, userOptions = {}) {
       excludedTasks,
     });
 
-    for (const c of run.settledCalls) everSettledCallKeys.add(c.key);
-    for (const c of run.unsettledCalls) everUnsettledCalls.set(c.key, c.label);
+    if (run.ok) {
+      for (const c of run.unsettledCalls) unsettledCallsInPassingRuns.add(c.label);
+    }
     for (const b of run.concurrentBlocks ?? []) {
       if (b.yields > 0) everYieldedBlocks.add(b.id);
       else everZeroYieldBlocks.set(b.id, b.tasks);
@@ -531,9 +541,7 @@ export async function exploreSchedules(fn, userOptions = {}) {
     }
   }
 
-  const neverSettledCalls = [...everUnsettledCalls.entries()]
-    .filter(([key]) => !everSettledCallKeys.has(key))
-    .map(([, label]) => label);
+  const neverSettledCalls = [...unsettledCallsInPassingRuns];
   const uncontrolledConcurrentBlocks = [...everZeroYieldBlocks.entries()]
     .filter(([id]) => !everYieldedBlocks.has(id))
     .map(([, tasks]) => tasks);

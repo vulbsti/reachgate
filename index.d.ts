@@ -80,6 +80,7 @@ export interface SemanticStep {
 
 export interface SemanticSchedule {
   seed?: number;
+  check?: string;
   captureGlobals?: boolean;
   expectedError?: string;
   steps?: SemanticStep[];

@@ -146,6 +146,12 @@ test('CLI replay rejects renamed checks (no silent checks[0] fallback) and flags
     const run = await runCli(['run', suitePath, '--no-coverage', '--out', join(dir, 'out')], dir);
     assert.equal(run.code, 1);
     const replayFile = join(dir, 'out', 'replays', 'failing.json');
+    const replayData = JSON.parse(readFileSync(replayFile, 'utf8'));
+
+    // Portable replay token carries check name and targets the 2nd check ('failing'), NOT checks[0] ('other')!
+    const tokenReplay = await runCli(['replay', suitePath, replayData.replayToken], dir);
+    assert.equal(tokenReplay.code, 0);
+    assert.match(tokenReplay.out, /REPRODUCED: failing/);
 
     // Rename 'failing' -> 'renamed': replay MUST NOT fall back to 'other' (checks[0])!
     writeFileSync(
@@ -156,7 +162,7 @@ test('CLI replay rejects renamed checks (no silent checks[0] fallback) and flags
     assert.equal(renamedReplay.code, 3);
     assert.match(renamedReplay.err, /not found/);
 
-    // Different error at the exact same decision point must NOT claim REPRODUCED (exit 3)
+    // Different error at the exact same decision point must NOT claim REPRODUCED (exit 3 + consistent --json)
     writeFileSync(
       suitePath,
       `export default {\n  failing: async (sim) => { if (sim.choice('tab', ['a', 'b']) === 'b') throw new Error('unrelated crash'); },\n};\n`,
@@ -164,6 +170,24 @@ test('CLI replay rejects renamed checks (no silent checks[0] fallback) and flags
     const mismatchReplay = await runCli(['replay', replayFile], dir);
     assert.equal(mismatchReplay.code, 3);
     assert.match(mismatchReplay.out, /DIFFERENT FAILURE/);
+
+    const mismatchJson = await runCli(['replay', replayFile, '--json'], dir);
+    assert.equal(mismatchJson.code, 3);
+    const parsedMismatch = JSON.parse(mismatchJson.out);
+    assert.equal(parsedMismatch.verdict, 'incomplete');
+    assert.equal(parsedMismatch.failure.reproducible, false);
+    assert.deepEqual(parsedMismatch.errorMismatch, { expected: 'lost update', actual: 'unrelated crash' });
+
+    // Background unhandled rejection via CLI exits 1 with verdict 'fail' (never hidden as PASS exit 0)
+    const bgFile = join(dir, 'bg.checks.mjs');
+    writeFileSync(bgFile, `export default async function bg(sim) { const save = sim.fn(async () => { throw new Error('save failed'); }); void save(); sim.outcome('done'); }\n`);
+    const bgRun = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, 'bin', 'reachgate.mjs'), 'run', bgFile, '--json', '--no-coverage', '--out', join(dir, 'out-bg')],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(bgRun.status, 1, `stderr=${bgRun.stderr}`);
+    assert.equal(JSON.parse(bgRun.stdout).verdict, 'fail');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

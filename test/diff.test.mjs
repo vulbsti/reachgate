@@ -169,6 +169,13 @@ test('compareBehavioralDiff catches inverted batch order and refuses PASS on inc
   assert.equal(partialRenamed.verdict, 'incomplete');
   assert.equal(partialRenamed.lostOutcomes.length, 0);
   assert.equal(partialRenamed.unverifiedOutcomes.length, 1);
+
+  // 5. Identical code with expectOutcome under tight maxSchedules: 1 must return INCOMPLETE (never false FAIL!)
+  const expChoice = async (sim) => sim.expectOutcome(sim.choice('op', ['save', 'abort']), ['save', 'abort']);
+  const cappedBase = await verify('same', expChoice, { maxSchedules: 1, coverage: false });
+  const cappedSame = await compareBehavioralDiff('same', cappedBase, expChoice, { maxSchedules: 1, coverage: false });
+  assert.equal(cappedSame.verdict, 'incomplete');
+  assert.deepEqual(cappedSame.stillMissingExpected, []);
 });
 
 test('git-native `reachgate diff --base main` isolates workspace symlinks and supports Day-1 uncommitted check files', async () => {
@@ -190,17 +197,19 @@ test('git-native `reachgate diff --base main` isolates workspace symlinks and su
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'] }, null, 2) + '\n');
     writeFileSync(join(dir, 'packages', 'state', 'package.json'), JSON.stringify({ name: '@sample/state', version: '1.0.0', exports: './index.mjs' }) + '\n');
     writeFileSync(join(dir, 'packages', 'state', 'index.mjs'), "export const display = 'busy';\n");
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ mode: 'busy' }) + '\n');
     symlinkSync(REPO_ROOT, join(dir, 'node_modules', 'reachgate'), 'junction');
     symlinkSync(join(dir, 'packages', 'state'), join(dir, 'node_modules', '@sample', 'state'), 'junction');
 
-    git('add', '.gitignore', 'package.json', 'packages');
+    git('add', '.gitignore', 'package.json', 'packages', 'config.json');
     git('commit', '-m', 'base');
 
-    // Change workspace package AND add a brand-new UNCOMMITTED check file (Day-1 workflow!)
+    // Change workspace package AND cwd-relative config.json AND add a brand-new UNCOMMITTED check file (Day-1 workflow!)
     writeFileSync(join(dir, 'packages', 'state', 'index.mjs'), "export const display = 'idle';\n");
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ mode: 'idle' }) + '\n');
     writeFileSync(
       join(dir, 'workspace.checks.mjs'),
-      `import { defineCheck } from 'reachgate';\nimport { display } from '@sample/state';\nexport default defineCheck('state', async (sim) => sim.observe(display));\n`,
+      `import { readFileSync } from 'node:fs';\nimport { defineCheck } from 'reachgate';\nimport { display } from '@sample/state';\nexport default [\n  defineCheck('state', async (sim) => sim.observe(display)),\n  defineCheck('cwd-config', async (sim) => sim.observe(JSON.parse(readFileSync('./config.json', 'utf8')).mode)),\n];\n`,
     );
 
     let out = '', err = '';
@@ -211,6 +220,8 @@ test('git-native `reachgate diff --base main` isolates workspace symlinks and su
     });
 
     assert.equal(code, 1, `expected exit 1 on workspace package change, got ${code}; out=${out}; err=${err}`);
+    assert.match(out, /PR behavioral diff: state/);
+    assert.match(out, /PR behavioral diff: cwd-config/);
     assert.match(out, /before = busy\s+→\s+after = idle/);
     assert.match(err, /does not exist at main/);
 

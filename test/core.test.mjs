@@ -367,10 +367,75 @@ test('diagnoseFailure distinguishes sim.fetch bodies and replay preserves captur
   assert.equal(earlyCrash.verdict, 'incomplete');
   assert.equal(earlyCrash.diverged, true);
 
-  // Different error on a 0-step schedule -> errorMismatch recorded
+  // Different error on a 0-step schedule -> errorMismatch marks verdict incomplete and reproducible false
   const zeroStepFail = await verify('zero step', async () => { throw new Error('original error'); }, { coverage: false });
   const mismatch = await verify('zero step', async () => { throw new Error('other error'); }, { replay: zeroStepFail.replayToken, coverage: false });
+  assert.equal(mismatch.verdict, 'incomplete');
+  assert.equal(mismatch.failure.reproducible, false);
   assert.deepEqual(mismatch.errorMismatch, { expected: 'original error', actual: 'other error' });
+});
+
+test('unhandled background promise rejection fails cleanly, Request objects & primitive types keep distinct identities, per-branch unsettled calls and task-scoped choices are enforced', async () => {
+  // 1. Unhandled rejection from background void save() must fail the run (never PASS!)
+  const bgFail = await verify('background save', async (sim) => {
+    const save = sim.fn(async () => { throw new Error('save failed'); }, { name: 'save' });
+    const refresh = sim.fn(async () => 'fresh', { name: 'refresh' });
+    void save();
+    await refresh();
+    sim.outcome('finished');
+  }, { coverage: false });
+  assert.equal(bgFail.verdict, 'fail');
+  assert.match(bgFail.failure.error.message, /save failed/);
+
+  // 2. Standard Request objects without explicit key preserve distinct identities across reorder
+  const makeReqBatch = (urls) => async (sim) => {
+    const get = sim.fetch(async (req) => new URL(req.url).pathname.slice(1));
+    const order = [];
+    await sim.concurrent({
+      batch: async () => Promise.all(urls.map(async (u) => { order.push(await get(new Request(u))); })),
+    });
+    if (order[order.length - 1] === 'personal') throw new Error('stale personal overwrote global');
+  };
+  const reqFail = await verify('request batch', makeReqBatch(['https://ex.test/personal', 'https://ex.test/global']), { coverage: false });
+  assert.equal(reqFail.verdict, 'fail');
+  const reqReordered = await verify('request batch', makeReqBatch(['https://ex.test/global', 'https://ex.test/personal']), { replay: reqFail.failure.schedule, coverage: false });
+  assert.equal(reqReordered.verdict, 'fail');
+  assert.match(reqReordered.failure.error.message, /stale personal overwrote global/);
+
+  // 3. Primitive types 123 vs "123" do not collide in sim.choice
+  const primCheck = async (sim) => sim.outcome(typeof sim.choice('id', [123, '123']));
+  const primRes = await verify('prim types', primCheck, { coverage: false });
+  const primReplay = await verify('prim types', primCheck, { replay: primRes.outcomes.string, coverage: false });
+  assert.deepEqual(Object.keys(primReplay.outcomes), ['string']);
+
+  // 4. One settled branch must NOT hide an unsettled call on another branch
+  const branchUnsettled = async (sim) => {
+    const skip = sim.choice('cancelled', [false, true]);
+    const save = sim.fn(async (id) => (skip ? new Promise(() => {}) : id), { name: 'flush' });
+    if (skip) void save('doc');
+    else await save('doc');
+    sim.outcome(skip ? 'cancelled' : 'saved');
+  };
+  const buRes = await verify('branch unsettled', branchUnsettled, { coverage: false });
+  assert.equal(buRes.verdict, 'incomplete');
+  const buReplay = await verify('branch unsettled', branchUnsettled, { replay: buRes.outcomes.cancelled, coverage: false });
+  assert.equal(buReplay.verdict, 'incomplete');
+
+  // 5. Reordering tasks must NOT silently transfer a choice/fault from Task A to Task B
+  const makeTaskChoice = (reverse) => async (sim) => {
+    const flags = {};
+    const names = reverse ? ['B', 'A'] : ['A', 'B'];
+    const tasks = Object.fromEntries(names.map((name) => [name, async () => {
+      flags[name] = sim.choice('timeout', [false, true]);
+      await sim.clock.sleep(name === 'A' ? 1 : 2);
+    }]));
+    await sim.concurrent(tasks);
+    sim.outcome(`A=${flags.A} B=${flags.B}`);
+  };
+  const tcRes = await verify('task choice', makeTaskChoice(false), { coverage: false });
+  const tcReversed = await verify('task choice', makeTaskChoice(true), { replay: tcRes.outcomes['A=true B=false'], coverage: false });
+  assert.equal(tcReversed.verdict, 'incomplete');
+  assert.equal(tcReversed.diverged, true);
 });
 
 test('sim.store helpers (has, keys, delete) and sim.fetch with error fault work cleanly', async () => {

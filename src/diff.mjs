@@ -29,6 +29,17 @@ function isInsideDir(child, parent) {
   return rel !== '' && !rel.startsWith('..') && !rel.startsWith(sep);
 }
 
+async function withCwd(targetDir, fn) {
+  const prev = process.cwd();
+  if (prev === targetDir) return fn();
+  process.chdir(targetDir);
+  try {
+    return await fn();
+  } finally {
+    process.chdir(prev);
+  }
+}
+
 /**
  * Link `repoRoot/node_modules` into `tmpDir/node_modules` without leaking workspace packages
  * from the working tree into the base worktree.
@@ -207,9 +218,11 @@ export async function compareBehavioralDiff(name, baseResult, headFn, options = 
     }
   }
 
-  const stillMissingExpected = (headResult.expectedOutcomes ?? []).filter(
-    (o) => !(o in headResult.outcomes) && !recoveredOutcomes.includes(o),
-  );
+  const stillMissingExpected = headResult.verdict === 'incomplete'
+    ? []
+    : (headResult.expectedOutcomes ?? []).filter(
+        (o) => !(o in headResult.outcomes) && !recoveredOutcomes.includes(o),
+      );
 
   const incompleteReasons = [];
   if (baseResult?.verdict === 'incomplete') {
@@ -298,8 +311,12 @@ export async function diffGit({ baseRef = 'HEAD', file, cwd = process.cwd(), loa
       copyFileSync(absDiskFile, baseDiskFile);
       warnings.push(`check file "${relDiskFile}" does not exist at ${baseRef}; running working tree check file against ${baseRef} code`);
     }
+    const relCwd = relative(repoRoot, cwd);
+    const candidateBaseCwd = relCwd && !relCwd.startsWith('..') ? join(tmpDir, relCwd) : tmpDir;
+    const baseWorkCwd = existsSync(candidateBaseCwd) ? candidateBaseCwd : tmpDir;
+
     const baseFile = exportName ? `${baseDiskFile}#${exportName}` : baseDiskFile;
-    const baseChecks = await loadChecks(baseFile, tmpDir);
+    const baseChecks = await withCwd(baseWorkCwd, () => loadChecks(baseFile, baseWorkCwd));
     const headChecks = await loadChecks(absFile, cwd);
 
     const baseByName = new Map(baseChecks.map((c) => [c.name, c]));
@@ -326,7 +343,7 @@ export async function diffGit({ baseRef = 'HEAD', file, cwd = process.cwd(), loa
         });
         continue;
       }
-      const baseResult = await exploreSchedules(baseCheck.fn, { ...options, ...baseCheck.options, coverage: false });
+      const baseResult = await withCwd(baseWorkCwd, () => exploreSchedules(baseCheck.fn, { ...options, ...baseCheck.options, coverage: false }));
       const d = await compareBehavioralDiff(headCheck.name, baseResult, headCheck.fn, { ...options, ...headCheck.options });
       diffs.push({ ...d, isNew: false });
     }

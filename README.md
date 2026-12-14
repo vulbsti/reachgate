@@ -8,7 +8,7 @@ Drop a 15-line `verify()` check straight into **Vitest** or **`node:test`** (or 
 - **Catches real async & distributed bugs.** Two-phase service yields pause both *before* a remote call runs and *after* its side effect happens (before the reply reaches the caller), exposing TOCTOU races, retry-after-timeout double charges, stale reconnect replies, deadlocks, and lease-expiry bugs.
 - **Honest 3-state verdicts (`PASS` / `FAIL` / `INCOMPLETE`).** Zero speculative pruning that could silently skip bugs. If a schedule budget cuts exploration short or an async call is left permanently unsettled, `reachgate` reports `INCOMPLETE` (exit 3)—never a false green `PASS`.
 - **Behavioral PR diff without baseline merge conflicts.** `reachgate diff --base main` checks out `main` in a temporary worktree, compares both reachable outcomes (replaying `main`'s winning schedules before blaming) and **sequence → observation** equivalence—catching subtle regressions even when no bug-specific assertion was written.
-- **Standalone regression tests & visual trace viewer.** Every confirmed failure writes a self-contained `.reachgate/trace.html` swimlane timeline and exports to a zero-`reachgate`-dependency `node:test` or Vitest file via `reachgate export-test`.
+- **Executable regression tests & visual trace viewer.** Every confirmed failure writes a self-contained `.reachgate/trace.html` swimlane timeline and exports to a runnable `node:test` or Vitest regression test via `reachgate export-test` (or a zero-`reachgate` Promise-gate scaffold with `--standalone`).
 - **Zero runtime dependencies.** Plain Node.js ESM (`>=20`, native `.ts` on Node `22.6+`), complete TypeScript definitions in [`index.d.ts`](index.d.ts).
 
 ## Install
@@ -62,7 +62,7 @@ FAIL  checkout handles concurrent pay, webhook, and cancel (6ms)
      4. pay()              stripe.charge("ord-1", 100, "key_0.002735721180215478") → {"chargeId":"ch_2"}
      5. pay()              wrote ord-1 = {"id":"ord-1","total":100,"currency":"USD","status":"paid"...}
 
-  Why it happened: stripe.charge timed out AFTER already running remotely, and pay() called it again without reusing the same idempotency guard.
+  Why it happened: Observed: stripe.charge timed out after running remotely, and pay() called stripe.charge again with different arguments.
 
   Replay only this failure:  REACHGATE_REPLAY=<semantic-token>
   Saved replay file:         .reachgate/replays/checkout_handles_concurrent_pay_webhook_and_cancel.json
@@ -85,8 +85,8 @@ Even without writing a bug-specific invariant, recording UI/system states with `
 FAIL  PR behavioral diff: history loading across reconnect
 
   Behavioral differences on identical event sequences (2):
-    • After [originalReq:fetchPage:ok]:  before = busy  →  after = idle
-    • After [currentReq:fetchPage:ok -> originalReq:fetchPage:ok]:  before = error  →  after = idle
+    • After [originalReq:fetchPage:A#1:ok]:  before = busy  →  after = idle
+    • After [currentReq:fetchPage:B#1:ok -> originalReq:fetchPage:A#1:ok]:  before = error  →  after = idle
 ```
 
 ### When exploration couldn't finish
@@ -105,7 +105,7 @@ reachgate init [--ts]                       # scaffold starter check file + reac
 reachgate run [file]                        # run checks, write .reachgate/report.{json,md} & trace.html
 reachgate diff --base main [file]           # git-native PR behavioral diff (temporary worktree)
 reachgate replay [file] <token|replay.json> # replay one failure deterministically
-reachgate export-test <replay.json>         # generate a standalone node:test or Vitest regression test
+reachgate export-test <replay.json>         # generate an executable node:test or Vitest regression test (--standalone for zero-reachgate scaffold)
 ```
 
 ### Exit codes
@@ -148,6 +148,7 @@ Run `reachgate run` (and `reachgate diff --base main` on refactors/fixes). Exit 
 - **Simulated boundaries, not an OS hypervisor.** `reachgate` controls async ordering at boundaries you wrap (`sim.store`, `sim.service`, `sim.fn`, `sim.fetch`, `sim.clock`). It cannot intercept TCP sockets inside a live Postgres or Redis process; inject an in-memory store or mock boundary just as you would in a Vitest integration test.
 - **Bounded, not unbounded proof.** Iterative preemption bounding checks *all* schedules within `(maxPreemptions, maxFaultsPerRun)` up to `maxSchedules` with zero unsafe pruning. A bug requiring more preemptions or more concurrent tasks than declared in the test won't be seen — and the PASS line explicitly states the exact bound checked.
 - **No global patching by default.** `sim.clock`, `sim.random`, and `sim.uuid` are scoped to `sim` so parallel Vitest tests never collide. Pass `{ captureGlobals: true }` (or `--capture-globals`) when testing code that calls bare `Date.now()`, `Math.random()`, or `setTimeout()`.
+- **Worktree isolation in `reachgate diff`.** `diff --base <ref>` isolates base imports, npm/pnpm/yarn workspace symlinks, and relative `process.cwd()` file reads inside a temporary git worktree, but runs in the same Node process (not a separate container), so hardcoded absolute paths or external databases are not sandboxed.
 
 ## Docs
 

@@ -257,33 +257,39 @@ async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliO
     if (schedule && data.error != null && schedule.expectedError == null) {
       schedule = { ...schedule, expectedError: String(data.error) };
     }
-    checkName = data.check ?? null;
+    checkName = data.check ?? schedule?.check ?? null;
     if (!fileSpec && data.source) fileSpec = data.source;
   } else {
     schedule = decodeSchedule(tokenOrFile);
+    checkName = schedule?.check ?? null;
   }
   if (!fileSpec) throw new UsageError('replay needs a check file: reachgate replay <file> <token>');
 
   const r = await withIsolatedStdout(flags.json, async () => {
     const checks = await loadChecks(fileSpec, existsSync(resolve(cwd, fileSpec.split('#')[0])) ? cwd : configDir);
     const explicitSingleExport = fileSpec.includes('#') && checks.length === 1;
-    const target = checkName
-      ? (checks.find((c) => c.name === checkName) ?? (explicitSingleExport ? checks[0] : null))
-      : checks[0];
-    if (!target) {
-      throw new LoadError(`check "${checkName}" not found in ${fileSpec} (available: ${checks.map((c) => c.name).join(', ')})`);
+    let target;
+    if (checkName) {
+      target = checks.find((c) => c.name === checkName) ?? (explicitSingleExport ? checks[0] : null);
+      if (!target) {
+        throw new LoadError(`check "${checkName}" not found in ${fileSpec} (available: ${checks.map((c) => c.name).join(', ')})`);
+      }
+    } else if (checks.length > 1) {
+      throw new UsageError(`replay token does not specify a check name and ${fileSpec} has multiple checks (${checks.map((c) => c.name).join(', ')}); pass ${fileSpec}#<export> or a saved replay JSON file`);
+    } else {
+      target = checks[0];
     }
     return verify(target.name, target.fn, { ...cfgOpts, ...target.options, ...cliOpts, replay: schedule, coverage: false });
   });
   if (flags.json) {
     say(JSON.stringify(sanitizeResult(r), null, 2));
-  } else if (r.diverged || r.verdict === 'incomplete') {
-    say(r.text);
   } else if (r.errorMismatch) {
     say(`DIFFERENT FAILURE (did not reproduce original bug): ${r.name}`);
     say(`  Expected error: ${r.errorMismatch.expected}`);
     say(`  Actual error:   ${r.errorMismatch.actual}`);
     say('');
+    say(r.text);
+  } else if (r.diverged || r.verdict === 'incomplete') {
     say(r.text);
   } else if (r.failure) {
     say(`REPRODUCED: ${r.name}`);
@@ -356,6 +362,7 @@ function sanitizeResult(r) {
     exhaustive: r.exhaustive,
     stoppedBy: r.stoppedBy,
     incompleteReasons: r.incompleteReasons,
+    errorMismatch: r.errorMismatch ?? null,
     ms: r.ms,
     outcomes: Object.keys(r.outcomes ?? {}),
     expectedOutcomes: r.expectedOutcomes ?? [],

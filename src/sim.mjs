@@ -10,6 +10,51 @@ import { canonicalSafe, keyOfSafe } from './canonical.mjs';
 
 const realSetImmediate = globalThis.setImmediate;
 const als = new AsyncLocalStorage();
+let nextRunId = 1;
+const activeRuns = new Map(); // runId -> Map<Promise, unknown>
+let savedUnhandledListeners = null;
+
+function dispatchUnhandledRejection(reason, promise) {
+  const store = als.getStore();
+  if (store?.runId && activeRuns.has(store.runId)) {
+    activeRuns.get(store.runId).set(promise, reason);
+    return;
+  }
+  if (savedUnhandledListeners && savedUnhandledListeners.length > 0) {
+    for (const fn of savedUnhandledListeners) fn.call(process, reason, promise);
+  } else {
+    throw reason;
+  }
+}
+
+function dispatchRejectionHandled(promise) {
+  for (const map of activeRuns.values()) map.delete(promise);
+}
+
+function registerRunRejectionTrap(runId) {
+  const map = new Map();
+  if (activeRuns.size === 0) {
+    savedUnhandledListeners = process.rawListeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    process.on('unhandledRejection', dispatchUnhandledRejection);
+    process.on('rejectionHandled', dispatchRejectionHandled);
+  }
+  activeRuns.set(runId, map);
+  return {
+    map,
+    release() {
+      activeRuns.delete(runId);
+      if (activeRuns.size === 0) {
+        process.off('unhandledRejection', dispatchUnhandledRejection);
+        process.off('rejectionHandled', dispatchRejectionHandled);
+        for (const fn of savedUnhandledListeners ?? []) {
+          process.on('unhandledRejection', fn);
+        }
+        savedUnhandledListeners = null;
+      }
+    },
+  };
+}
 
 /** Short, readable formatting for values inside failure play-by-plays. */
 export function brief(val) {
@@ -114,6 +159,7 @@ function installAmbientHooks(engine) {
  */
 export class SimEngine {
   constructor(policy, { seed = 1, startTime = 1_700_000_000_000, maxYields = 500 } = {}) {
+    this.runId = nextRunId++;
     this.policy = policy;
     this.rand = rng(seed);
     this.now = startTime;
@@ -154,7 +200,7 @@ export class SimEngine {
 
   _currentTask() {
     const ctx = als.getStore();
-    return ctx ?? { taskId: 'main', name: 'main' };
+    return ctx ?? { runId: this.runId, taskId: 'main', name: 'main' };
   }
 
   _scheduleTimer(fn, delay = 0) {
@@ -326,7 +372,12 @@ export class SimEngine {
           faults,
           key,
           twoPhase,
-          formatArgs: (url, init) => `${(init?.method ?? 'GET').toUpperCase()} ${String(url)}`,
+          formatArgs: (input, init) => {
+            if (typeof Request !== 'undefined' && input instanceof Request) {
+              return `${(init?.method ?? input.method ?? 'GET').toUpperCase()} ${input.url}`;
+            }
+            return `${(init?.method ?? 'GET').toUpperCase()} ${String(input)}`;
+          },
         });
       },
 
@@ -504,7 +555,7 @@ export class SimEngine {
           const taskId = `t${idx}:${name}`;
           const meta = { id: taskId, name, done: false, steps: 0, error: null };
           engine.tasks.set(taskId, meta);
-          return als.run({ taskId, name }, async () => {
+          return als.run({ runId: engine.runId, taskId, name }, async () => {
             try {
               results[idx] = await fn();
             } catch (err) {
@@ -573,7 +624,7 @@ export class SimEngine {
                 engine.preemptions++;
               }
               engine.lastTaskId = 'clock';
-              als.run({ taskId: timer.taskId, name: timer.task }, () => timer.fn());
+              als.run({ runId: engine.runId, taskId: timer.taskId, name: timer.task }, () => timer.fn());
               await flushMicrotasks();
             } else {
               const [item] = engine.ready.splice(chosen.index, 1);
@@ -611,13 +662,25 @@ export class SimEngine {
 export async function runOnce(fn, policy, options = {}) {
   const engine = new SimEngine(policy, options);
   const restore = options.captureGlobals ? installAmbientHooks(engine) : null;
+  const trap = registerRunRejectionTrap(engine.runId);
+
   let error = null;
   try {
-    await fn(engine.handle());
+    await als.run({ runId: engine.runId, taskId: 'main', name: 'main' }, () => fn(engine.handle()));
   } catch (err) {
     error = err;
   } finally {
-    if (restore) restore();
+    // Give Node one immediate turn so fire-and-forget promise rejections surface before finalizing.
+    try {
+      await flushMicrotasks();
+    } finally {
+      trap.release();
+      if (restore) restore();
+    }
+  }
+  if (!error && trap.map.size > 0) {
+    const first = trap.map.values().next().value;
+    error = first instanceof Error ? first : new Error(`Unhandled promise rejection: ${String(first)}`);
   }
   const settledCalls = [...engine.startedCalls.values()].filter((c) => c.settled).map((c) => ({ key: c.key, label: c.label }));
   const unsettledCalls = [...engine.startedCalls.values()].filter((c) => !c.settled).map((c) => ({ key: c.key, label: c.label }));

@@ -43,7 +43,12 @@ function walk(v, safe, seen) {
     if (safe) {
       if (v instanceof RegExp) return `"__re:${v.toString()}"`;
       if (v instanceof URL) return `"__url:${v.href}"`;
+      if (v instanceof URLSearchParams) return `"__params:${v.toString()}"`;
       if (v instanceof Error) return `"__err:${v.name}:${v.message}"`;
+      if (typeof Request !== 'undefined' && v instanceof Request) {
+        const hdrs = [...v.headers.entries()].sort().map(([k, x]) => `[${JSON.stringify(k)},${JSON.stringify(x)}]`).join(',');
+        return `{"__request__":{"headers":[${hdrs}],"method":${JSON.stringify(v.method)},"url":${JSON.stringify(v.url)}}}`;
+      }
       if (typeof Headers !== 'undefined' && v instanceof Headers) {
         return '{"__headers__":[' + [...v.entries()].sort().map(([k, x]) => `[${JSON.stringify(k)},${JSON.stringify(x)}]`).join(',') + ']}';
       }
@@ -69,10 +74,16 @@ export function keyOf(value) {
   return c.length <= 64 ? c : digest(c);
 }
 
-/** Non-throwing compact canonical key for operation arguments and sim.choice options. */
+/** Non-throwing compact canonical key for operation arguments and sim.choice options.
+ * Preserves primitive types (e.g. 123 !== "123", true !== "true") while keeping short strings readable. */
 export function keyOfSafe(value) {
-  if (typeof value === 'string') return value.length <= 48 ? value : `sha1:${digest(value).slice(0, 12)}`;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'string') {
+    const reserved = /^(?:num|bool|str|sha1):/.test(value);
+    const tagged = reserved ? `str:${value}` : value;
+    return tagged.length <= 48 ? tagged : `sha1:${digest(canonicalSafe(value)).slice(0, 12)}`;
+  }
+  if (typeof value === 'number') return `num:${Object.is(value, -0) ? '0' : String(value)}`;
+  if (typeof value === 'boolean') return `bool:${value}`;
   const c = canonicalSafe(value);
   return c.length <= 48 ? c : `sha1:${digest(c).slice(0, 12)}`;
 }

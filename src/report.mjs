@@ -11,6 +11,7 @@ export function exitCodeOf(verdict) {
 
 export function encodeSchedule(schedule) {
   const payload = { seed: schedule.seed ?? 1 };
+  if (schedule.check) payload.check = schedule.check;
   if (schedule.captureGlobals) payload.captureGlobals = true;
   if (schedule.steps) payload.steps = schedule.steps;
   else payload.choices = schedule.choices ?? [];
@@ -96,7 +97,7 @@ export function formatResult(name, result) {
       L.push('');
     }
 
-    const token = result.replayToken ?? encodeSchedule(f.schedule);
+    const token = result.replayToken ?? encodeSchedule({ ...f.schedule, check: name });
     L.push(`  Replay only this failure:  REACHGATE_REPLAY=${token}`);
     if (result.replayFile) L.push(`  Saved replay file:         ${result.replayFile}`);
     return L.join('\n');
@@ -251,7 +252,7 @@ export function replayArtifact(name, source, result) {
     error: errMsg,
     hint: diagnoseFailure(f.run),
     reproducible: f.reproducible,
-    replayToken: encodeSchedule(schedule),
+    replayToken: encodeSchedule({ ...schedule, check: name }),
     schedule,
     trace: f.run.trace.map((e) => ({ task: e.task, op: e.op, text: e.text, key: e.key ?? null })),
   };
