@@ -128,3 +128,95 @@ export default defineCheck('history across reconnect', async (sim) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('compareBehavioralDiff catches inverted batch order and refuses PASS on incomplete base, renamed ops, or budget-capped diverged head', async () => {
+  // 1. Batched Promise.all with same fn name but different args: flipping observed result is caught!
+  const makeBatch = (flip) => async (sim) => {
+    const load = sim.fn(async (id) => id, { name: 'load', key: (id) => id });
+    const order = [];
+    await sim.concurrent({ batch: async () => Promise.all(['A', 'B'].map(async (id) => order.push(await load(id)))) });
+    sim.observe(flip ? order[0] : order[order.length - 1]);
+  };
+  const baseBatch = await verify('batch', makeBatch(false), { coverage: false });
+  const batchDiff = await compareBehavioralDiff('batch', baseBatch, makeBatch(true), { coverage: false });
+  assert.equal(batchDiff.verdict, 'fail');
+  assert.equal(batchDiff.behaviorChanges.length, 2);
+
+  // 2. Incomplete base must NOT return PASS even if head matches the single seen branch
+  const twoChoice = async (sim) => sim.observe(sim.choice('tab', ['first', 'second']));
+  const partialBase = await verify('partial', twoChoice, { maxSchedules: 1, coverage: false });
+  assert.equal(partialBase.verdict, 'incomplete');
+  const diffFromPartial = await compareBehavioralDiff('partial', partialBase, async (sim) => sim.observe('first'), { coverage: false });
+  assert.equal(diffFromPartial.verdict, 'incomplete');
+
+  // 3. Renamed operation with flipped values must return INCOMPLETE (not false PASS!)
+  const makeOp = (opName, flip) => async (sim) => {
+    const req = sim.fn(async (id) => id, { name: opName });
+    await sim.concurrent({
+      a: async () => { await req('A'); sim.observe(flip ? 'ready' : 'loading'); },
+      b: async () => { await req('B'); sim.observe(flip ? 'loading' : 'ready'); },
+    });
+  };
+  const opBase = await verify('op', makeOp('fetch', false), { coverage: false });
+  const renamedDiff = await compareBehavioralDiff('op', opBase, makeOp('getPage', true), { coverage: false });
+  assert.equal(renamedDiff.verdict, 'incomplete');
+  assert.ok(renamedDiff.unmatchedSequences.length > 0);
+
+  // 4. Incomplete head with renamed choice must return INCOMPLETE (not false FAIL claiming outcome lost!)
+  const fullBase = await verify('full', twoChoice, { coverage: false });
+  const renamedChoice = async (sim) => sim.observe(sim.choice('renamed', ['first', 'second']));
+  const partialRenamed = await compareBehavioralDiff('full', fullBase, renamedChoice, { maxSchedules: 1, coverage: false });
+  assert.equal(partialRenamed.verdict, 'incomplete');
+  assert.equal(partialRenamed.lostOutcomes.length, 0);
+  assert.equal(partialRenamed.unverifiedOutcomes.length, 1);
+});
+
+test('git-native `reachgate diff --base main` isolates workspace symlinks and supports Day-1 uncommitted check files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-workspace-'));
+  const git = (...args) => {
+    const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+
+  try {
+    git('init', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+
+    mkdirSync(join(dir, 'packages', 'state'), { recursive: true });
+    mkdirSync(join(dir, 'node_modules', '@sample'), { recursive: true });
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n.reachgate/\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'mono', private: true, workspaces: ['packages/*'] }, null, 2) + '\n');
+    writeFileSync(join(dir, 'packages', 'state', 'package.json'), JSON.stringify({ name: '@sample/state', version: '1.0.0', exports: './index.mjs' }) + '\n');
+    writeFileSync(join(dir, 'packages', 'state', 'index.mjs'), "export const display = 'busy';\n");
+    symlinkSync(REPO_ROOT, join(dir, 'node_modules', 'reachgate'), 'junction');
+    symlinkSync(join(dir, 'packages', 'state'), join(dir, 'node_modules', '@sample', 'state'), 'junction');
+
+    git('add', '.gitignore', 'package.json', 'packages');
+    git('commit', '-m', 'base');
+
+    // Change workspace package AND add a brand-new UNCOMMITTED check file (Day-1 workflow!)
+    writeFileSync(join(dir, 'packages', 'state', 'index.mjs'), "export const display = 'idle';\n");
+    writeFileSync(
+      join(dir, 'workspace.checks.mjs'),
+      `import { defineCheck } from 'reachgate';\nimport { display } from '@sample/state';\nexport default defineCheck('state', async (sim) => sim.observe(display));\n`,
+    );
+
+    let out = '', err = '';
+    const code = await cliMain(['diff', '--base', 'main', 'workspace.checks.mjs', '--no-coverage'], {
+      cwd: dir,
+      out: (s) => { out += s; },
+      err: (s) => { err += s; },
+    });
+
+    assert.equal(code, 1, `expected exit 1 on workspace package change, got ${code}; out=${out}; err=${err}`);
+    assert.match(out, /before = busy\s+→\s+after = idle/);
+    assert.match(err, /does not exist at main/);
+
+    const worktrees = git('worktree', 'list', '--porcelain');
+    assert.equal(worktrees.split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -119,6 +119,51 @@ test('CLI --json isolates stdout from application console.log so output stays va
     const parsed = JSON.parse(r.stdout);
     assert.equal(parsed.verdict, 'pass');
     assert.match(r.stderr, /NOISY APP LOG/);
+
+    // Delayed timer console.log must also NOT corrupt stdout JSON after main() completes
+    const delayed = join(dir, 'delayed.checks.mjs');
+    writeFileSync(delayed, `export default async function delayed(sim) { setTimeout(() => console.log('LATE TELEMETRY'), 30); sim.observe('done'); }\n`);
+    const rDelayed = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, 'bin', 'reachgate.mjs'), 'run', delayed, '--json', '--no-coverage', '--out', join(dir, 'out2')],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(rDelayed.status, 0, `stderr=${rDelayed.stderr}`);
+    assert.equal(JSON.parse(rDelayed.stdout).verdict, 'pass');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI replay rejects renamed checks (no silent checks[0] fallback) and flags different failure errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-replay-strict-'));
+  try {
+    const suitePath = join(dir, 'suite.mjs');
+    writeFileSync(
+      suitePath,
+      `export default {\n  other: async (sim) => { sim.choice('tab', ['a', 'b']); },\n  failing: async (sim) => { if (sim.choice('tab', ['a', 'b']) === 'b') throw new Error('lost update'); },\n};\n`,
+    );
+    const run = await runCli(['run', suitePath, '--no-coverage', '--out', join(dir, 'out')], dir);
+    assert.equal(run.code, 1);
+    const replayFile = join(dir, 'out', 'replays', 'failing.json');
+
+    // Rename 'failing' -> 'renamed': replay MUST NOT fall back to 'other' (checks[0])!
+    writeFileSync(
+      suitePath,
+      `export default {\n  other: async (sim) => { sim.choice('tab', ['a', 'b']); },\n  renamed: async (sim) => { if (sim.choice('tab', ['a', 'b']) === 'b') throw new Error('lost update'); },\n};\n`,
+    );
+    const renamedReplay = await runCli(['replay', replayFile], dir);
+    assert.equal(renamedReplay.code, 3);
+    assert.match(renamedReplay.err, /not found/);
+
+    // Different error at the exact same decision point must NOT claim REPRODUCED (exit 3)
+    writeFileSync(
+      suitePath,
+      `export default {\n  failing: async (sim) => { if (sim.choice('tab', ['a', 'b']) === 'b') throw new Error('unrelated crash'); },\n};\n`,
+    );
+    const mismatchReplay = await runCli(['replay', replayFile], dir);
+    assert.equal(mismatchReplay.code, 3);
+    assert.match(mismatchReplay.out, /DIFFERENT FAILURE/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

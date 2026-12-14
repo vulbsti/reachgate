@@ -67,6 +67,26 @@ test('example: agent-orchestrator catches both naive TOCTOU and subtle 2-tool bo
     sim.expectOutcome(job.status, ['completed', 'failed', 'cancelled']);
   }, { maxPreemptions: 1, maxFaultsPerRun: 1, maxSchedules: 3000, coverage: false });
   assert.equal(rThrow.verdict, 'pass');
+
+  // When one required tool fails and another succeeds (without cancel), job MUST finish 'failed', never 'completed'!
+  const rMixedFail = await verify('fixed orchestrator marks job failed when one of two tools throws', async (sim) => {
+    const db = sim.store({ 'job-1': { id: 'job-1', status: 'running', workspace: 'active' } });
+    let buildRan = false;
+    const tools = sim.service({
+      async exec(_id, cmd) {
+        if (cmd === 'build') { buildRan = true; throw new Error('build failed'); }
+        return { ok: true };
+      },
+    }, { name: 'tools', key: (id, cmd) => `${id}:${cmd}` });
+    const orch = new FixedAgentOrchestrator(db, tools);
+
+    await sim.concurrent({
+      build: () => orch.runTool('job-1', 'build'),
+      test: () => orch.runTool('job-1', 'test'),
+    });
+    if (buildRan) assert.equal(db.peek('job-1').status, 'failed');
+  }, { coverage: false });
+  assert.equal(rMixedFail.verdict, 'pass');
 });
 
 test('example: history-loader sequence diff catches both reconnect bugs without invariants', async () => {

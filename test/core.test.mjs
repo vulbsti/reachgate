@@ -51,7 +51,7 @@ test('abandoned unsettled async call returns INCOMPLETE mechanically', async () 
   assert.equal(res.verdict, 'incomplete');
   assert.equal(res.ok, false);
   assert.ok(res.neverSettledCalls.some((c) => c.includes('stuckCall')));
-  assert.match(res.text, /never finished in any explored run/);
+  assert.match(res.text, /never finished/);
 });
 
 test('semantic replay reproduces exact bug and rejects incompatible changed code', async () => {
@@ -257,9 +257,120 @@ test('double-replay determinism check catches hidden external state honestly', a
     assert.ok(db.peek('x') <= 2, 'unexpected value');
   }, { coverage: false });
 
-  assert.equal(res.verdict, 'fail');
+  assert.equal(res.verdict, 'incomplete');
   assert.equal(res.failure.reproducible, false);
-  assert.match(res.text, /non-deterministic code detected/i);
+  assert.match(res.text, /non-deterministic/i);
+});
+
+test('unified op identity: reordered Promise.all requests preserve semantic replay & long choice options do not collide', async () => {
+  const makeBatch = (ids) => async (sim) => {
+    const load = sim.fn(async (id) => id, { name: 'load', key: (id) => id });
+    const order = [];
+    await sim.concurrent({
+      batch: async () => Promise.all(ids.map(async (id) => { order.push(await load(id)); })),
+    });
+    sim.outcome(order.join(''));
+    if (order[order.length - 1] === 'A') throw new Error('stale A overwrote B');
+  };
+
+  const fail = await verify('batched load', makeBatch(['A', 'B']), { coverage: false });
+  assert.equal(fail.verdict, 'fail');
+
+  // Reordering creation order ['A','B'] -> ['B','A'] must STILL reproduce the exact bug via resource identity!
+  const reordered = await verify('batched load', makeBatch(['B', 'A']), { replay: fail.failure.schedule, coverage: false });
+  assert.equal(reordered.verdict, 'fail');
+  assert.match(reordered.failure.error.message, /stale A overwrote B/);
+
+  // Long sim.choice strings differing only at the end must NOT collide under truncation
+  const urls = [
+    'https://some-long-domain.example.test/api/v1/organizations/first',
+    'https://some-long-domain.example.test/api/v1/organizations/second',
+  ];
+  const urlCheck = async (sim) => sim.outcome(sim.choice('url', urls));
+  const explored = await verify('long urls', urlCheck, { coverage: false });
+  const rep = await verify('long urls', urlCheck, { replay: explored.outcomes[urls[1]], coverage: false });
+  assert.equal(rep.verdict, 'pass');
+  assert.deepEqual(Object.keys(rep.outcomes), [urls[1]]);
+});
+
+test('completeness: repeated unsettled call, direct replay unsettled call, and mixed controlled/uncontrolled concurrent blocks all return INCOMPLETE', async () => {
+  // 1st call settles, 2nd call with identical args never settles -> per-call key catches it!
+  const dupUnsettled = async (sim) => {
+    let i = 0;
+    const get = sim.fn(async (id) => (++i === 1 ? id : new Promise(() => {})), { name: 'fetch' });
+    await get('page');
+    void get('page');
+  };
+  assert.equal((await verify('dup unsettled', dupUnsettled, { coverage: false })).verdict, 'incomplete');
+  assert.equal((await verify('dup unsettled', dupUnsettled, { replay: { steps: [] }, coverage: false })).verdict, 'incomplete');
+
+  // Controlled setup block MUST NOT mask an uncontrolled sim.concurrent block later!
+  const mixedBlocks = async (sim) => {
+    let n = 0;
+    await sim.concurrent({
+      a: async () => { await sim.clock.sleep(1); },
+      b: async () => { await sim.clock.sleep(2); },
+    });
+    await sim.concurrent({
+      a: async () => { const x = n; await Promise.resolve(); n = x + 1; },
+      b: async () => { const x = n; await Promise.resolve(); n = x + 1; },
+    });
+    sim.outcome(`count=${n}`);
+  };
+  const rMixed = await verify('mixed concurrent', mixedBlocks, { coverage: false });
+  assert.equal(rMixed.verdict, 'incomplete');
+  assert.match(rMixed.text, /0 controlled async boundaries/);
+
+  // Non-deterministic failure that changes error messages on replay preserves original error and returns incomplete
+  let n = 0;
+  const unstable = await verify('changing error', async () => {
+    throw new Error(n++ === 0 ? 'lost update' : 'cache already warm');
+  }, { coverage: false });
+  assert.equal(unstable.verdict, 'incomplete');
+  assert.equal(unstable.failure.reproducible, false);
+  assert.equal(unstable.failure.error.message, 'lost update');
+});
+
+test('diagnoseFailure distinguishes sim.fetch bodies and replay preserves captureGlobals + rejects early crash / error mismatch', async () => {
+  const timed = await verify('fetch different bodies', async (sim) => {
+    const req = sim.fetch(async () => true, { faults: ['timeout'] });
+    await sim.concurrent({
+      checkout: async () => {
+        try {
+          await req('/charge', { method: 'POST', body: 'first' });
+        } catch {
+          await req('/charge', { method: 'POST', body: 'second' });
+          throw new Error('duplicate');
+        }
+      },
+    });
+  }, { coverage: false });
+  assert.equal(timed.verdict, 'fail');
+  assert.match(timed.text, /different arguments/);
+
+  // captureGlobals is persisted in schedule & replayToken
+  const capFn = async (sim) => {
+    const t = Date.now();
+    const pick = sim.choice('branch', ['a', 'b']);
+    if (pick === 'b' && t === 1_700_000_000_000) throw new Error('virtual clock caught');
+  };
+  const capFail = await verify('cap globals', capFn, { captureGlobals: true, coverage: false });
+  assert.equal(capFail.verdict, 'fail');
+  assert.equal(capFail.failure.schedule.captureGlobals, true);
+  // Replaying without passing captureGlobals explicitly must inherit it from the saved token!
+  const capReplay = await verify('cap globals', capFn, { replay: capFail.replayToken, coverage: false });
+  assert.equal(capReplay.verdict, 'fail');
+  assert.match(capReplay.failure.error.message, /virtual clock caught/);
+
+  // Early crash before recorded steps -> ReplayDivergedError (incomplete), NOT reproduced
+  const earlyCrash = await verify('cap globals', async () => { throw new Error('fixture missing'); }, { replay: capFail.replayToken, coverage: false });
+  assert.equal(earlyCrash.verdict, 'incomplete');
+  assert.equal(earlyCrash.diverged, true);
+
+  // Different error on a 0-step schedule -> errorMismatch recorded
+  const zeroStepFail = await verify('zero step', async () => { throw new Error('original error'); }, { coverage: false });
+  const mismatch = await verify('zero step', async () => { throw new Error('other error'); }, { replay: zeroStepFail.replayToken, coverage: false });
+  assert.deepEqual(mismatch.errorMismatch, { expected: 'original error', actual: 'other error' });
 });
 
 test('sim.store helpers (has, keys, delete) and sim.fetch with error fault work cleanly', async () => {

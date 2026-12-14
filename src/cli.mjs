@@ -200,8 +200,7 @@ export async function main(argv = process.argv.slice(2), io = { out: (s) => proc
 
     const anyFail = results.some((r) => r.verdict === 'fail');
     const anyIncomplete = results.some((r) => r.verdict === 'incomplete');
-    const anyNonDet = results.some((r) => r.failure && !r.failure.reproducible);
-    const overall = anyNonDet ? 'incomplete' : anyFail ? 'fail' : anyIncomplete ? 'incomplete' : 'pass';
+    const overall = anyFail ? 'fail' : anyIncomplete ? 'incomplete' : 'pass';
 
     let traceHtmlPath = null;
     if (results.some((r) => r.failure)) {
@@ -255,6 +254,9 @@ async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliO
   if (existsSync(maybePath)) {
     const data = JSON.parse(readFileSync(maybePath, 'utf8'));
     schedule = data.schedule ?? data;
+    if (schedule && data.error != null && schedule.expectedError == null) {
+      schedule = { ...schedule, expectedError: String(data.error) };
+    }
     checkName = data.check ?? null;
     if (!fileSpec && data.source) fileSpec = data.source;
   } else {
@@ -264,13 +266,24 @@ async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliO
 
   const r = await withIsolatedStdout(flags.json, async () => {
     const checks = await loadChecks(fileSpec, existsSync(resolve(cwd, fileSpec.split('#')[0])) ? cwd : configDir);
-    const target = checkName ? (checks.find((c) => c.name === checkName) ?? checks[0]) : checks[0];
-    if (!target) throw new UsageError(`could not find check "${checkName}" in ${fileSpec}`);
+    const explicitSingleExport = fileSpec.includes('#') && checks.length === 1;
+    const target = checkName
+      ? (checks.find((c) => c.name === checkName) ?? (explicitSingleExport ? checks[0] : null))
+      : checks[0];
+    if (!target) {
+      throw new LoadError(`check "${checkName}" not found in ${fileSpec} (available: ${checks.map((c) => c.name).join(', ')})`);
+    }
     return verify(target.name, target.fn, { ...cfgOpts, ...target.options, ...cliOpts, replay: schedule, coverage: false });
   });
   if (flags.json) {
     say(JSON.stringify(sanitizeResult(r), null, 2));
   } else if (r.diverged || r.verdict === 'incomplete') {
+    say(r.text);
+  } else if (r.errorMismatch) {
+    say(`DIFFERENT FAILURE (did not reproduce original bug): ${r.name}`);
+    say(`  Expected error: ${r.errorMismatch.expected}`);
+    say(`  Actual error:   ${r.errorMismatch.actual}`);
+    say('');
     say(r.text);
   } else if (r.failure) {
     say(`REPRODUCED: ${r.name}`);
@@ -279,8 +292,8 @@ async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliO
   } else {
     say(`NOT REPRODUCED (fixed?): ${r.name} — the recorded schedule replayed cleanly without failing.`);
   }
-  // Replay exit codes: 0 = reproduced, 1 = no longer fails (fixed), 3 = diverged/incomplete
-  if (r.diverged || r.verdict === 'incomplete') return EXIT.INCOMPLETE;
+  // Replay exit codes: 0 = reproduced exact bug, 1 = no longer fails (fixed), 3 = diverged / mismatched / incomplete
+  if (r.diverged || r.verdict === 'incomplete' || r.errorMismatch) return EXIT.INCOMPLETE;
   return r.failure ? EXIT.PASS : EXIT.FAIL;
 }
 

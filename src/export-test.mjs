@@ -26,8 +26,10 @@ export function exportTest(name, resultOrReplay, { format = 'node', mode = 'auto
     trace = f.run.trace ?? [];
     schedule = {
       seed: f.schedule.seed ?? 1,
+      ...(f.schedule.captureGlobals ? { captureGlobals: true } : {}),
       steps: f.schedule.steps ?? [],
       excludedTasks: f.schedule.excludedTasks ?? [],
+      expectedError: f.schedule.expectedError ?? String(f.error?.message ?? f.error),
     };
     resolvedSource = source ?? null;
   } else if (resultOrReplay?.schedule) {
@@ -36,8 +38,12 @@ export function exportTest(name, resultOrReplay, { format = 'node', mode = 'auto
     trace = resultOrReplay.trace ?? [];
     schedule = {
       seed: resultOrReplay.schedule.seed ?? 1,
+      ...(resultOrReplay.schedule.captureGlobals ? { captureGlobals: true } : {}),
       steps: resultOrReplay.schedule.steps ?? [],
       excludedTasks: resultOrReplay.schedule.excludedTasks ?? [],
+      ...(resultOrReplay.schedule.expectedError != null
+        ? { expectedError: resultOrReplay.schedule.expectedError }
+        : resultOrReplay.error != null ? { expectedError: String(resultOrReplay.error) } : {}),
     };
     resolvedSource = source ?? resultOrReplay.source ?? null;
   } else {
@@ -66,7 +72,10 @@ export function exportTest(name, resultOrReplay, { format = 'node', mode = 'auto
       '',
       `test(${JSON.stringify(`regression: ${name}`)}, async () => {`,
       `  const checks = await loadChecks(${JSON.stringify(resolvedSource)});`,
-      `  const target = checks.find((c) => c.name === ${JSON.stringify(name)}) ?? checks[0];`,
+      `  const target = checks.find((c) => c.name === ${JSON.stringify(name)});`,
+      `  if (!target) {`,
+      `    throw new Error(\`Check ${JSON.stringify(name)} not found in ${resolvedSource} (available: \${checks.map((c) => c.name).join(', ')})\`);`,
+      `  }`,
       `  await assertVerified(target.name, target.fn, { ...target.options, replay: SCHEDULE, coverage: false });`,
       '});',
       '',

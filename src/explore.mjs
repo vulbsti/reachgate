@@ -43,20 +43,89 @@ function defaultContinuation(ctx) {
 function describeDecision(ctx, idx) {
   if (ctx.kind === 'schedule') {
     const c = ctx.candidates[idx];
-    return { kind: 'schedule', task: c.task, op: c.op, label: c.label, seq: c.seq };
+    return {
+      kind: 'schedule',
+      task: c.task,
+      op: c.op,
+      ...(c.resource != null ? { resource: c.resource } : {}),
+      label: c.label,
+      seq: c.seq,
+    };
   }
-  return { kind: ctx.kind, label: ctx.label, ...(ctx.seq != null ? { seq: ctx.seq } : {}), option: ctx.options[idx] };
+  return {
+    kind: ctx.kind,
+    ...(ctx.task ? { task: ctx.task } : {}),
+    ...(ctx.resource != null ? { resource: ctx.resource } : {}),
+    label: ctx.label,
+    ...(ctx.seq != null ? { seq: ctx.seq } : {}),
+    option: ctx.options[idx],
+  };
 }
 
 function formatStepDescriptor(step) {
-  if (step.kind === 'schedule') return `${step.task}()${step.seq != null ? `#${step.seq}` : ''} ${step.label}`;
-  return `${step.label}${step.seq != null ? `#${step.seq}` : ''}=${step.option}`;
+  if (step.kind === 'schedule') {
+    const res = step.resource && step.resource !== '*' ? ` [${step.resource}]` : '';
+    return `${step.task}()${step.seq != null ? `#${step.seq}` : ''}${res} ${step.label}`;
+  }
+  const res = step.resource && step.resource !== '*' ? `[${step.resource}] ` : '';
+  return `${res}${step.label}${step.seq != null ? `#${step.seq}` : ''}=${step.option}`;
+}
+
+function formatCandidate(c) {
+  const res = c.resource && c.resource !== '*' ? ` [${c.resource}]` : '';
+  return `${c.task}()#${c.seq}${res} ${c.label}`;
+}
+
+export function buildSchedule({ seed = 1, captureGlobals = false, steps = null, choices = null, excludedTasks = [], expectedError = null }) {
+  const out = { seed };
+  if (captureGlobals) out.captureGlobals = true;
+  if (steps) out.steps = steps;
+  if (choices) out.choices = choices;
+  out.excludedTasks = [...excludedTasks];
+  if (expectedError != null) out.expectedError = expectedError;
+  return out;
+}
+
+/**
+ * Single shared completeness evaluator used by exploreSchedules and direct verify() replay.
+ * Any unmeasured gap (diverged replay, uncontrolled wait, budget cap, unsettled call,
+ * 0-yield sim.concurrent block, or non-deterministic failure) yields INCOMPLETE, never PASS.
+ */
+export function collectCompletenessGaps({
+  failure = null,
+  divergedError = null,
+  uncontrolledWaitError = null,
+  stoppedBy = null,
+  maxSchedules = null,
+  maxPreemptions = null,
+  neverSettledCalls = [],
+  uncontrolledConcurrentBlocks = [],
+} = {}) {
+  if (failure && !failure.reproducible) {
+    return ['non-deterministic failure: replaying the exact same schedule did not reproduce the same error and trace'];
+  }
+  if (failure) return [];
+  const reasons = [];
+  if (divergedError) reasons.push(String(divergedError.message ?? divergedError));
+  if (uncontrolledWaitError) reasons.push(String(uncontrolledWaitError.message ?? uncontrolledWaitError));
+  if (stoppedBy === 'maxSchedules') {
+    reasons.push(`hit schedule budget (${maxSchedules} schedules) before finishing all combinations within ${maxPreemptions} task switch(es)`);
+  }
+  if (neverSettledCalls.length > 0) {
+    reasons.push(`started async call(s) [${neverSettledCalls.join(', ')}] never finished`);
+  }
+  for (const tasks of uncontrolledConcurrentBlocks) {
+    reasons.push(
+      `sim.concurrent([${tasks.join(', ')}]) ran ${tasks.length} tasks, but 0 controlled async boundaries were hit — reachgate could not explore alternative execution orders (wrap async calls with sim.fn(), sim.service(), sim.store(), or sim.clock)`,
+    );
+  }
+  return reasons;
 }
 
 function matchSemanticStep(ctx, step, stepNumber) {
   if (step.kind !== ctx.kind) {
     const offered = ctx.kind === 'schedule'
-      ? ctx.candidates.map((c) => `${c.task}()#${c.seq} ${c.label}`)
+      ? ctx.candidates.map(formatCandidate)
       : ctx.options.map((o) => `${ctx.label}=${o}`);
     throw new ReplayDivergedError(
       `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${ctx.kind} [${offered.join(', ')}]`,
@@ -68,18 +137,19 @@ function matchSemanticStep(ctx, step, stepNumber) {
     for (let i = 0; i < ctx.candidates.length; i++) {
       const c = ctx.candidates[i];
       const baseMatch = c.task === step.task && c.op === step.op && c.label === step.label;
+      const resourceMatch = step.resource == null || c.resource === step.resource;
       const seqMatch = step.seq == null || c.seq === step.seq;
-      if (baseMatch && seqMatch) matches.push(i);
+      if (baseMatch && resourceMatch && seqMatch) matches.push(i);
     }
     if (matches.length === 0) {
-      const offered = ctx.candidates.map((c) => `${c.task}()#${c.seq} ${c.label}`);
+      const offered = ctx.candidates.map(formatCandidate);
       throw new ReplayDivergedError(
         `Replay diverged at decision ${stepNumber}: "${formatStepDescriptor(step)}" is no longer offered; offered: [${offered.join(', ')}]`,
         { step: stepNumber, expected: formatStepDescriptor(step), offered },
       );
     }
     if (matches.length > 1) {
-      const offered = ctx.candidates.map((c) => `${c.task}()#${c.seq} ${c.label}`);
+      const offered = ctx.candidates.map(formatCandidate);
       throw new ReplayDivergedError(
         `Replay diverged at decision ${stepNumber}: "${formatStepDescriptor(step)}" is ambiguous (${matches.length} identical candidates offered)`,
         { step: stepNumber, expected: formatStepDescriptor(step), offered },
@@ -87,9 +157,12 @@ function matchSemanticStep(ctx, step, stepNumber) {
     }
     return matches[0];
   }
-  if (ctx.label !== step.label || (step.seq != null && ctx.seq != null && ctx.seq !== step.seq)) {
+  const resourceMismatch = step.resource != null && ctx.resource != null && ctx.resource !== step.resource;
+  const seqMismatch = step.seq != null && ctx.seq != null && ctx.seq !== step.seq;
+  if (ctx.label !== step.label || resourceMismatch || seqMismatch) {
+    const gotRes = ctx.resource ? `[${ctx.resource}] ` : '';
     throw new ReplayDivergedError(
-      `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${ctx.label}${ctx.seq != null ? `#${ctx.seq}` : ''}`,
+      `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${gotRes}${ctx.label}${ctx.seq != null ? `#${ctx.seq}` : ''}`,
       { step: stepNumber, expected: formatStepDescriptor(step), offered: ctx.options.map((o) => `${ctx.label}=${o}`) },
     );
   }
@@ -105,8 +178,8 @@ function matchSemanticStep(ctx, step, stepNumber) {
 
 /**
  * Replay a recorded schedule deterministically.
- * Supports semantic `{ steps, excludedTasks }` (strict: throws ReplayDivergedError on mismatch)
- * as well as `{ choices, excludedTasks }` (numeric indices).
+ * Supports semantic `{ steps, excludedTasks, seed, captureGlobals, expectedError }`
+ * (strict: throws ReplayDivergedError on mismatch) as well as `{ choices, excludedTasks }`.
  */
 export async function replaySchedule(fn, schedule, options = {}) {
   const semanticSteps = Array.isArray(schedule.steps) ? schedule.steps : null;
@@ -125,7 +198,7 @@ export async function replaySchedule(fn, schedule, options = {}) {
         picked = matchSemanticStep(ctx, semanticSteps[idx], idx + 1);
       } else if (strict && semanticSteps && idx >= semanticSteps.length) {
         const offered = ctx.kind === 'schedule'
-          ? ctx.candidates.map((c) => `${c.task}() ${c.label}`)
+          ? ctx.candidates.map(formatCandidate)
           : ctx.options.map((o) => `${ctx.label}=${o}`);
         throw new ReplayDivergedError(
           `Replay diverged at decision ${idx + 1}: recorded schedule ended after ${semanticSteps.length} decisions, but code offered [${offered.join(', ')}]`,
@@ -150,32 +223,55 @@ export async function replaySchedule(fn, schedule, options = {}) {
   };
 
   const effectiveSeed = schedule.seed ?? options.seed ?? 1;
-  const run = await runOnce(fn, policy, { seed: effectiveSeed, captureGlobals: options.captureGlobals ?? false });
+  const effectiveCaptureGlobals = schedule.captureGlobals ?? options.captureGlobals ?? false;
+  const run = await runOnce(fn, policy, { seed: effectiveSeed, captureGlobals: effectiveCaptureGlobals });
 
-  // Strict semantic replay: reject if the code ended early leaving recorded steps unconsumed
+  // Strict semantic replay: reject if the code ended or threw before consuming all recorded steps
   let error = run.error;
   let ok = run.ok;
-  if (strict && semanticSteps && !error && idx < semanticSteps.length) {
-    error = new ReplayDivergedError(
-      `Replay diverged: code finished after ${idx} decision(s), but recorded schedule had ${semanticSteps.length} step(s) (next expected: ${formatStepDescriptor(semanticSteps[idx])})`,
-      { step: idx + 1, expected: formatStepDescriptor(semanticSteps[idx]), offered: [] },
-    );
-    ok = false;
+  if (strict && semanticSteps && idx < semanticSteps.length) {
+    if (!error) {
+      error = new ReplayDivergedError(
+        `Replay diverged: code finished after ${idx} decision(s), but recorded schedule had ${semanticSteps.length} step(s) (next expected: ${formatStepDescriptor(semanticSteps[idx])})`,
+        { step: idx + 1, expected: formatStepDescriptor(semanticSteps[idx]), offered: [] },
+      );
+      ok = false;
+    } else if (!(error instanceof ReplayDivergedError) && !(error instanceof UncontrolledWaitError)) {
+      const msg = String(error?.message ?? error);
+      error = new ReplayDivergedError(
+        `Replay diverged: code threw "${msg}" after ${idx} decision(s), before reaching recorded step ${idx + 1} (${formatStepDescriptor(semanticSteps[idx])})`,
+        { step: idx + 1, expected: formatStepDescriptor(semanticSteps[idx]), offered: [] },
+      );
+      ok = false;
+    }
+  }
+
+  const diverged = error instanceof ReplayDivergedError;
+  const uncontrolledWait = error instanceof UncontrolledWaitError;
+  let errorMismatch = null;
+  if (strict && !ok && !diverged && !uncontrolledWait && schedule.expectedError != null) {
+    const actual = String(error?.message ?? error);
+    if (actual !== schedule.expectedError) {
+      errorMismatch = { expected: schedule.expectedError, actual };
+    }
   }
 
   return {
     ...run,
     ok,
     error,
-    diverged: error instanceof ReplayDivergedError,
-    uncontrolledWait: error instanceof UncontrolledWaitError,
+    diverged,
+    uncontrolledWait,
+    errorMismatch,
     decisions,
-    schedule: {
+    schedule: buildSchedule({
       seed: effectiveSeed,
+      captureGlobals: effectiveCaptureGlobals,
       steps: recordedSteps,
       choices: decisions.map((d) => d.picked),
-      excludedTasks: [...excludedTasks],
-    },
+      excludedTasks,
+      expectedError: schedule.expectedError ?? null,
+    }),
   };
 }
 
@@ -186,17 +282,20 @@ export async function replaySchedule(fn, schedule, options = {}) {
  *   3. (Opt-in `shrinkTasks: true` only) Drop unnecessary concurrent tasks
  */
 async function shrinkFailure(fn, failingSchedule, errorMessage, options) {
-  let best = {
+  let best = buildSchedule({
     seed: failingSchedule.seed ?? options.seed ?? 1,
+    captureGlobals: failingSchedule.captureGlobals ?? options.captureGlobals ?? false,
     steps: failingSchedule.steps ? [...failingSchedule.steps] : null,
     choices: [...(failingSchedule.choices ?? [])],
-    excludedTasks: [...(failingSchedule.excludedTasks ?? [])],
-  };
-  let bestRun = await replaySchedule(fn, best, options);
-  if (bestRun.ok) return { schedule: best, run: bestRun, shrunk: false };
-
+    excludedTasks: failingSchedule.excludedTasks ?? [],
+    expectedError: errorMessage,
+  });
   const sameBug = (r) => !r.ok && !r.diverged && String(r.error?.message ?? r.error) === errorMessage;
+  let bestRun = await replaySchedule(fn, best, options);
+  if (!sameBug(bestRun)) return { schedule: failingSchedule, run: null, shrunk: false };
+
   const initialLen = bestRun.trace.length;
+  const replayBase = { seed: best.seed, captureGlobals: best.captureGlobals, expectedError: errorMessage };
 
   // Axis 1: Drop injected faults
   for (let i = 0; i < bestRun.decisions.length; i++) {
@@ -204,7 +303,7 @@ async function shrinkFailure(fn, failingSchedule, errorMessage, options) {
     if (d.kind === 'fault' && d.picked > 0) {
       const candChoices = [...best.choices];
       candChoices[i] = 0;
-      const r = await replaySchedule(fn, { choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
+      const r = await replaySchedule(fn, { ...replayBase, choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
       if (sameBug(r)) {
         best = r.schedule;
         bestRun = r;
@@ -223,7 +322,7 @@ async function shrinkFailure(fn, failingSchedule, errorMessage, options) {
         if (stayIdx !== -1 && stayIdx !== d.picked) {
           const candChoices = [...best.choices];
           candChoices[i] = stayIdx;
-          const r = await replaySchedule(fn, { choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
+          const r = await replaySchedule(fn, { ...replayBase, choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
           if (sameBug(r) && (r.preemptions < bestRun.preemptions || r.trace.length < bestRun.trace.length)) {
             best = r.schedule;
             bestRun = r;
@@ -280,15 +379,15 @@ export async function exploreSchedules(fn, userOptions = {}) {
   let stoppedBy = 'exhausted';
   let failure = null;
   let uncontrolledWaitError = null;
-  let maxConcurrentTasks = 0;
-  let totalControlledYields = 0;
 
   const outcomeWitnesses = new Map();
   const sequenceObservations = new Map();
   const expectedOutcomes = new Set(opts.expectOutcomes ?? []);
   const excludedTasks = new Set(opts.excludedTasks ?? []);
-  const everSettledCalls = new Set();
-  const everUnsettledCalls = new Set();
+  const everSettledCallKeys = new Set();
+  const everUnsettledCalls = new Map(); // callKey -> human label
+  const everYieldedBlocks = new Set();
+  const everZeroYieldBlocks = new Map(); // blockId -> taskNames[]
 
   const popNext = () => {
     for (let p = 0; p < buckets.length; p++) {
@@ -350,13 +449,20 @@ export async function exploreSchedules(fn, userOptions = {}) {
 
     schedulesRun++;
     const run = await runOnce(fn, policy, { seed: opts.seed, captureGlobals: opts.captureGlobals });
-    const runSchedule = { seed: opts.seed, steps: semanticSteps, choices: [...chosenPath], excludedTasks: [...excludedTasks] };
+    const runSchedule = buildSchedule({
+      seed: opts.seed,
+      captureGlobals: opts.captureGlobals,
+      steps: semanticSteps,
+      choices: [...chosenPath],
+      excludedTasks,
+    });
 
-    maxConcurrentTasks = Math.max(maxConcurrentTasks, run.concurrentTaskCount ?? 0);
-    totalControlledYields += run.yields ?? 0;
-
-    for (const c of run.settledCalls) everSettledCalls.add(c);
-    for (const c of run.unsettledCalls) everUnsettledCalls.add(c);
+    for (const c of run.settledCalls) everSettledCallKeys.add(c.key);
+    for (const c of run.unsettledCalls) everUnsettledCalls.set(c.key, c.label);
+    for (const b of run.concurrentBlocks ?? []) {
+      if (b.yields > 0) everYieldedBlocks.add(b.id);
+      else everZeroYieldBlocks.set(b.id, b.tasks);
+    }
     for (const eo of run.expectedOutcomes) expectedOutcomes.add(eo);
 
     for (const o of run.outcomes) {
@@ -382,6 +488,8 @@ export async function exploreSchedules(fn, userOptions = {}) {
         exhaustive = false;
         break;
       }
+      const errMsg = String(run.error?.message ?? run.error);
+      runSchedule.expectedError = errMsg;
       failure = {
         error: run.error,
         run,
@@ -401,40 +509,44 @@ export async function exploreSchedules(fn, userOptions = {}) {
     const errMsg = String(failure.error?.message ?? failure.error);
     if (opts.shrink) {
       const s = await shrinkFailure(fn, failure.schedule, errMsg, opts);
-      failure.schedule = s.schedule;
-      failure.run = s.run;
-      failure.shrunk = s.shrunk;
+      if (s.run) {
+        failure.schedule = s.schedule;
+        failure.run = s.run;
+        failure.shrunk = s.shrunk;
+      }
     }
+    failure.schedule.expectedError = errMsg;
     if (opts.verifyDeterminism) {
       const r1 = await replaySchedule(fn, failure.schedule, opts);
       const r2 = await replaySchedule(fn, failure.schedule, opts);
       const traceEq = JSON.stringify(r1.trace.map((e) => `${e.task}:${e.text}`)) === JSON.stringify(r2.trace.map((e) => `${e.task}:${e.text}`));
-      const sameErr = !r1.ok && !r2.ok && !r1.diverged && !r2.diverged && String(r1.error?.message ?? r1.error) === String(r2.error?.message ?? r2.error);
+      const r1Msg = String(r1.error?.message ?? r1.error);
+      const r2Msg = String(r2.error?.message ?? r2.error);
+      const sameErr = !r1.ok && !r2.ok && !r1.diverged && !r2.diverged && r1Msg === errMsg && r2Msg === errMsg;
       failure.reproducible = traceEq && sameErr;
       if (!failure.reproducible) {
-        failure.nonDeterministicDetail = { trace1: r1.trace, trace2: r2.trace, ok1: r1.ok, ok2: r2.ok };
+        stoppedBy = 'nonDeterministic';
+        failure.nonDeterministicDetail = { trace1: r1.trace, trace2: r2.trace, ok1: r1.ok, ok2: r2.ok, err1: r1Msg, err2: r2Msg };
       }
     }
   }
 
-  const neverSettledCalls = [...everUnsettledCalls].filter((c) => !everSettledCalls.has(c));
-  const incompleteReasons = [];
-  if (!failure) {
-    if (uncontrolledWaitError) {
-      incompleteReasons.push(uncontrolledWaitError.message);
-    }
-    if (stoppedBy === 'maxSchedules') {
-      incompleteReasons.push(`hit schedule budget (${opts.maxSchedules} schedules) before finishing all combinations within ${opts.maxPreemptions} task switch(es)`);
-    }
-    if (neverSettledCalls.length > 0) {
-      incompleteReasons.push(`started async call(s) [${neverSettledCalls.join(', ')}] never finished in any explored run`);
-    }
-    if (maxConcurrentTasks >= 2 && totalControlledYields === 0) {
-      incompleteReasons.push(
-        `sim.concurrent ran ${maxConcurrentTasks} tasks, but 0 controlled async boundaries were hit — reachgate could not explore alternative execution orders (wrap async calls with sim.fn(), sim.service(), sim.store(), or sim.clock)`,
-      );
-    }
-  }
+  const neverSettledCalls = [...everUnsettledCalls.entries()]
+    .filter(([key]) => !everSettledCallKeys.has(key))
+    .map(([, label]) => label);
+  const uncontrolledConcurrentBlocks = [...everZeroYieldBlocks.entries()]
+    .filter(([id]) => !everYieldedBlocks.has(id))
+    .map(([, tasks]) => tasks);
+
+  const incompleteReasons = collectCompletenessGaps({
+    failure,
+    uncontrolledWaitError,
+    stoppedBy,
+    maxSchedules: opts.maxSchedules,
+    maxPreemptions: opts.maxPreemptions,
+    neverSettledCalls,
+    uncontrolledConcurrentBlocks,
+  });
 
   const missingOutcomes = [];
   if (!failure && incompleteReasons.length === 0 && opts.checkMissingOutcomes && expectedOutcomes.size > 0) {
@@ -444,8 +556,8 @@ export async function exploreSchedules(fn, userOptions = {}) {
   }
 
   let verdict = 'pass';
-  if (failure || missingOutcomes.length > 0) verdict = 'fail';
-  else if (incompleteReasons.length > 0) verdict = 'incomplete';
+  if (incompleteReasons.length > 0) verdict = 'incomplete';
+  else if (failure || missingOutcomes.length > 0) verdict = 'fail';
 
   return {
     ok: verdict === 'pass',

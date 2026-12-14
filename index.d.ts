@@ -72,6 +72,7 @@ export interface SemanticStep {
   kind: 'schedule' | 'fault' | 'choice';
   task?: string;
   op?: string;
+  resource?: string;
   label: string;
   seq?: number;
   option?: string;
@@ -79,6 +80,8 @@ export interface SemanticStep {
 
 export interface SemanticSchedule {
   seed?: number;
+  captureGlobals?: boolean;
+  expectedError?: string;
   steps?: SemanticStep[];
   choices?: number[];
   excludedTasks?: string[];
@@ -128,6 +131,7 @@ export interface VerifyResult {
   verdict: Verdict;
   replayed: boolean;
   diverged: boolean;
+  errorMismatch: { expected: string; actual: string } | null;
   schedulesRun: number;
   maxPreemptions: number;
   maxFaultsPerRun: number;
@@ -168,10 +172,13 @@ export interface BehavioralDiff {
   ok: boolean;
   verdict: Verdict;
   head: VerifyResult;
+  incompleteReasons: string[];
   lostOutcomes: LostOutcome[];
+  unverifiedOutcomes: Array<{ outcome: string; replayError: string }>;
   recoveredOutcomes: string[];
   addedOutcomes: string[];
   behaviorChanges: BehaviorChange[];
+  unmatchedSequences: Array<{ sequence: string; before: string }>;
   stillMissingExpected: string[];
   text: string;
 }

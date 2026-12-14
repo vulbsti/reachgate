@@ -18,7 +18,7 @@ Writes:
 
 ### `reachgate diff --base <git-ref> [file]`
 
-Compares behavior between `<git-ref>` (default `HEAD`) and your current working tree using a temporary `git worktree` (always cleaned up on exit). No committed baseline file is needed.
+Compares behavior between `<git-ref>` (default `HEAD`) and your current working tree using a temporary `git worktree` (always cleaned up on exit), isolating workspace monorepo symlinks (`npm`/`pnpm`/`yarn`/`bun`) so working-tree packages never leak into the base run. If `[file]` does not exist at `<git-ref>` yet, the working-tree check file is run against `<git-ref>`'s code with a warning. No committed baseline file is needed.
 
 Checks two things:
 1. **Outcome reachability:** If an outcome reached on `<git-ref>` wasn't hit in the fresh search on the working tree, `reachgate` replays `<git-ref>`'s saved semantic schedule first before declaring it lost.
@@ -30,10 +30,10 @@ Writes `.reachgate/diff.json` and `.reachgate/diff.md`.
 
 Replays one failing schedule deterministically (either a `REACHGATE_REPLAY` base64url token or a saved `.reachgate/replays/<check>.json` file).
 
-Semantic replay checks that every recorded decision step is still offered by the code:
-- Exit `0`: failure reproduced cleanly.
+Semantic replay checks that the named check exists, every recorded decision step is still offered by the code, and the reproduced error matches the recorded failure:
+- Exit `0`: exact failure reproduced cleanly (preserves recorded `seed` and `captureGlobals`).
 - Exit `1`: schedule replayed cleanly and no longer fails (bug fixed).
-- Exit `3`: replay diverged (code no longer offers a recorded step).
+- Exit `3`: replay diverged, check name not found, different failure error occurred, or run was incomplete.
 
 ### `reachgate export-test <replay.json> [--format node|vitest] [--standalone] [--out FILE]`
 

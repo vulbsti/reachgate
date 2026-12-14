@@ -4,7 +4,7 @@ Every core guarantee of reachgate 0.2.0 mapped directly to automated tests and b
 
 ## Test & lint status
 
-- `npm test` (`node --test test/*.test.mjs`): **26 tests passing**
+- `npm test` (`node --test test/*.test.mjs`): **32 tests passing**
 - `npm run lint` (`eslint .`): **clean**
 - `npm run bench` (`node bench/run.mjs`): **9 CLI benchmark rows generated** in [docs/benchmarks.md](docs/benchmarks.md)
 
@@ -13,14 +13,14 @@ Every core guarantee of reachgate 0.2.0 mapped directly to automated tests and b
 | Claim | Evidence |
 | --- | --- |
 | Exact bounded exploration with zero unsafe pruning | `test/core.test.mjs`: *exact exploration checks all 4 of 4 independent sim.choice combinations* |
-| Budget cap and abandoned async calls return `INCOMPLETE` (exit 3), never `PASS` | `test/core.test.mjs`: *hitting maxSchedules returns INCOMPLETE*, *abandoned unsettled async call returns INCOMPLETE*; `test/cli.test.mjs`: `--max-schedules 1` exits 3 |
-| Semantic replay reproduces failures and rejects incompatible refactored code | `test/core.test.mjs`: *semantic replay reproduces exact bug and rejects incompatible changed code*; `test/cli.test.mjs`: `replay` exits 0 on buggy, 3 on diverged |
-| Sequence → observation diff catches subtle regressions without invariants | `test/diff.test.mjs`: *sequence->observation diff catches BOTH history-loader race bugs with zero invariants* |
-| Git-native `reachgate diff --base main` works on a real git repo and cleans up its worktree | `test/diff.test.mjs`: *git-native `reachgate diff --base main` detects behavioral regressions in a real git repo and cleans up worktree* |
-| Witness recovery prevents false failures on tight budgets | `test/diff.test.mjs`: *compareBehavioralDiff passes identical code even with expectOutcome + tight maxSchedules: 1* |
-| Virtual clock races multi-second TTLs in milliseconds without mutating globals | `test/core.test.mjs`: *virtual clock races 30s timeouts in <500ms without mutating globals*; `test/examples.test.mjs`: `lease-expiry` |
-| Deadlock and hidden-state nondeterminism caught honestly | `test/core.test.mjs`: *deadlock detection catches stuck promises*, *double-replay determinism check catches hidden external state* |
-| `exportTest` emits runnable zero-reachgate regression tests; `trace.html` has zero CDNs | `test/core.test.mjs`: *exportTest generates executable zero-reachgate regression tests and renderTraceHtml produces self-contained HTML* |
+| Unmeasured execution (budget cap, unsettled calls, uncontrolled waits, 0-yield `sim.concurrent` blocks, non-determinism) returns `INCOMPLETE` (exit 3), never `PASS` | `test/core.test.mjs`: *hitting maxSchedules returns INCOMPLETE*, *abandoned unsettled async call returns INCOMPLETE*, *completeness: repeated unsettled call, direct replay unsettled call, and mixed controlled/uncontrolled concurrent blocks all return INCOMPLETE*, *double-replay determinism check catches hidden external state honestly*; `test/cli.test.mjs`: `--max-schedules 1` exits 3 |
+| Unified operation identity keeps semantic replay intact across reordered `Promise.all` requests, distinct long choices, and strict check lookup / error matching | `test/core.test.mjs`: *unified op identity: reordered Promise.all requests preserve semantic replay & long choice options do not collide*, *diagnoseFailure distinguishes sim.fetch bodies and replay preserves captureGlobals + rejects early crash / error mismatch*; `test/cli.test.mjs`: *CLI replay rejects renamed checks and flags different failure errors* |
+| Sequence → observation diff catches subtle regressions without invariants and never masks incomplete base/head or renamed ops | `test/diff.test.mjs`: *sequence->observation diff catches BOTH history-loader race bugs with zero invariants*, *compareBehavioralDiff catches inverted batch order and refuses PASS on incomplete base, renamed ops, or budget-capped diverged head* |
+| Git-native `reachgate diff --base main` isolates npm workspace symlinks, supports Day-1 uncommitted check files, and cleans up its worktree | `test/diff.test.mjs`: *git-native `reachgate diff --base main` resolves bare `reachgate` package imports*, *isolates workspace symlinks and supports Day-1 uncommitted check files* |
+| Witness recovery avoids false `FAIL` while preserving `INCOMPLETE` when `maxSchedules` cuts search short | `test/diff.test.mjs`: *compareBehavioralDiff never erases INCOMPLETE when maxSchedules cuts search short (even if witnesses recover)* |
+| Virtual clock races multi-second TTLs in milliseconds without mutating globals by default | `test/core.test.mjs`: *virtual clock races 30s timeouts in <500ms without mutating globals by default*; `test/examples.test.mjs`: `lease-expiry` |
+| `exportTest` emits runnable replay regression tests (fails on bug, passes on fix) and explicit failing scaffolds; `trace.html` has zero CDNs | `test/core.test.mjs`: *exportTest never fake-passes: standalone scaffold fails until wired, replay test fails on bug and passes on fix* |
+| `--json` stdout stays valid JSON even with synchronous or delayed application `console.log` output | `test/cli.test.mjs`: *CLI --json isolates stdout from application console.log so output stays valid JSON* |
 | All 4 real-world examples verified (buggy fails, fixed passes, sneaky fails anti-vacuity) | `test/examples.test.mjs` (`checkout-race`, `agent-orchestrator`, `history-loader`, `lease-expiry`) |
 | Native `.ts` check files load cleanly on Node 22.6+ | `test/core.test.mjs`: *native TypeScript check file loads cleanly on Node 22.6+* |
 | Zero runtime dependencies | `package.json` has no `dependencies` field |

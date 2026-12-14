@@ -1,5 +1,5 @@
 // Primary developer API: verify(), assertVerified(), defineCheck(), defineSuite().
-import { exploreSchedules, replaySchedule } from './explore.mjs';
+import { exploreSchedules, replaySchedule, collectCompletenessGaps } from './explore.mjs';
 import { formatResult, encodeSchedule, decodeSchedule } from './report.mjs';
 
 function callerFilePath() {
@@ -29,12 +29,23 @@ export async function verify(name, fn, options = {}) {
   if (replayToken) {
     const schedule = typeof replayToken === 'string' ? decodeSchedule(replayToken) : replayToken;
     const run = await replaySchedule(fn, schedule, mergedOpts);
-    const isIncomplete = run.diverged || run.uncontrolledWait;
-    const verdict = isIncomplete ? 'incomplete' : run.ok ? 'pass' : 'fail';
+    const hasFailure = !run.ok && !run.diverged && !run.uncontrolledWait;
+    const failure = hasFailure ? { error: run.error, run, schedule: run.schedule, reproducible: true, shrunk: false } : null;
+    const neverSettledCalls = (run.unsettledCalls ?? []).map((c) => c.label);
+    const uncontrolledConcurrentBlocks = (run.concurrentBlocks ?? []).filter((b) => b.yields === 0).map((b) => b.tasks);
+    const incompleteReasons = collectCompletenessGaps({
+      failure,
+      divergedError: run.diverged ? run.error : null,
+      uncontrolledWaitError: run.uncontrolledWait ? run.error : null,
+      neverSettledCalls,
+      uncontrolledConcurrentBlocks,
+    });
+    const verdict = incompleteReasons.length > 0 ? 'incomplete' : failure ? 'fail' : 'pass';
     const result = {
       name,
       replayed: true,
       diverged: run.diverged,
+      errorMismatch: run.errorMismatch ?? null,
       ok: verdict === 'pass',
       verdict,
       schedulesRun: 1,
@@ -42,12 +53,12 @@ export async function verify(name, fn, options = {}) {
       maxFaultsPerRun: mergedOpts.maxFaultsPerRun ?? 2,
       exhaustive: false,
       boundCutoffs: { preemptions: 0, faults: 0 },
-      stoppedBy: run.diverged ? 'diverged' : run.uncontrolledWait ? 'uncontrolledWait' : run.ok ? 'replay-passed' : 'failure',
-      incompleteReasons: isIncomplete ? [String(run.error?.message ?? run.error)] : [],
-      neverSettledCalls: [],
+      stoppedBy: run.diverged ? 'diverged' : run.uncontrolledWait ? 'uncontrolledWait' : failure ? 'failure' : incompleteReasons.length ? 'incomplete' : 'replay-passed',
+      incompleteReasons,
+      neverSettledCalls,
       ms: 0,
-      failure: run.ok || isIncomplete ? null : { error: run.error, run, schedule: run.schedule, reproducible: true, shrunk: false },
-      replayToken: run.ok || isIncomplete ? null : encodeSchedule(run.schedule),
+      failure,
+      replayToken: failure ? encodeSchedule(run.schedule) : null,
       outcomes: Object.fromEntries(run.outcomes.map((o) => [o, run.schedule])),
       sequenceObservations: Object.fromEntries(
         [...run.observations.entries()].map(([k, v]) => [k, { values: [v], schedule: run.schedule }]),
@@ -61,7 +72,7 @@ export async function verify(name, fn, options = {}) {
 
   const res = await exploreSchedules(fn, mergedOpts);
   const replayTok = res.failure ? encodeSchedule(res.failure.schedule) : null;
-  const result = { name, replayed: false, diverged: false, replayToken: replayTok, ...res };
+  const result = { name, replayed: false, diverged: false, errorMismatch: null, replayToken: replayTok, ...res };
   return { ...result, text: formatResult(name, result) };
 }
 

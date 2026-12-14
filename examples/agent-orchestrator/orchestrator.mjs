@@ -141,16 +141,18 @@ export class FixedAgentOrchestrator {
     const outcome = await this.db.atomic(jobId, (cur) => {
       if (!cur) return { result: 'missing' };
       const remaining = Math.max(0, (cur.inFlightCount ?? 1) - 1);
+      const anyFailed = Boolean(cur.anyFailed || execErr);
       if (cur.cancelRequested) {
         if (remaining === 0) {
-          return { next: { ...cur, inFlightCount: 0, status: 'cancelled' }, result: 'cleanup-now' };
+          return { next: { ...cur, inFlightCount: 0, anyFailed, status: 'cancelled' }, result: 'cleanup-now' };
         }
-        return { next: { ...cur, inFlightCount: remaining }, result: 'waiting-others' };
+        return { next: { ...cur, inFlightCount: remaining, anyFailed }, result: 'waiting-others' };
       }
       if (remaining === 0) {
-        return { next: { ...cur, inFlightCount: 0, status: execErr ? 'failed' : 'completed' }, result: execErr ? 'failed' : 'completed' };
+        const finalStatus = anyFailed ? 'failed' : 'completed';
+        return { next: { ...cur, inFlightCount: 0, anyFailed, status: finalStatus }, result: finalStatus };
       }
-      return { next: { ...cur, inFlightCount: remaining }, result: 'running' };
+      return { next: { ...cur, inFlightCount: remaining, anyFailed }, result: execErr ? 'failed' : 'running' };
     });
 
     if (outcome === 'cleanup-now') {

@@ -10,10 +10,12 @@ export function exitCodeOf(verdict) {
 }
 
 export function encodeSchedule(schedule) {
-  const seed = schedule.seed ?? 1;
-  const payload = schedule.steps
-    ? { seed, steps: schedule.steps, excludedTasks: schedule.excludedTasks ?? [] }
-    : { seed, choices: schedule.choices ?? [], excludedTasks: schedule.excludedTasks ?? [] };
+  const payload = { seed: schedule.seed ?? 1 };
+  if (schedule.captureGlobals) payload.captureGlobals = true;
+  if (schedule.steps) payload.steps = schedule.steps;
+  else payload.choices = schedule.choices ?? [];
+  payload.excludedTasks = schedule.excludedTasks ?? [];
+  if (schedule.expectedError != null) payload.expectedError = schedule.expectedError;
   return Buffer.from(JSON.stringify(payload)).toString('base64url');
 }
 
@@ -49,7 +51,9 @@ export function formatResult(name, result) {
     for (const reason of result.incompleteReasons ?? []) {
       L.push(`  Could not finish checking: ${reason}.`);
     }
-    if (!result.diverged) {
+    if (result.failure && !result.failure.reproducible) {
+      L.push('  Check for module-level shared caches, real network calls, or unmocked I/O.');
+    } else if (result.stoppedBy === 'maxSchedules') {
       L.push(`  Checked ${result.schedulesRun} combination(s) so far with 0 bugs found, but more remain unchecked.`);
     }
     return L.join('\n');
@@ -156,7 +160,8 @@ export function formatDiff(name, diff) {
 
   if (diff.verdict === 'incomplete') {
     L.push(`INCOMPLETE  PR behavioral diff: ${name}`);
-    for (const reason of diff.head.incompleteReasons ?? []) {
+    const reasons = diff.incompleteReasons ?? diff.head?.incompleteReasons ?? [];
+    for (const reason of reasons) {
       L.push(`  Could not finish checking: ${reason}.`);
     }
     if (diff.recoveredOutcomes.length) {
@@ -231,19 +236,23 @@ export function gitDiffMarkdown(gitDiff) {
 /** Build a clean JSON-serializable replay file for `.reachgate/replays/<name>.json`. */
 export function replayArtifact(name, source, result) {
   const f = result.failure;
+  const errMsg = String(f.error?.message ?? f.error);
+  const schedule = {
+    seed: f.schedule.seed ?? 1,
+    ...(f.schedule.captureGlobals ? { captureGlobals: true } : {}),
+    steps: f.schedule.steps,
+    excludedTasks: f.schedule.excludedTasks ?? [],
+    expectedError: f.schedule.expectedError ?? errMsg,
+  };
   return {
     reachgate: 2,
     check: name,
     source,
-    error: String(f.error?.message ?? f.error),
+    error: errMsg,
     hint: diagnoseFailure(f.run),
     reproducible: f.reproducible,
-    replayToken: encodeSchedule(f.schedule),
-    schedule: {
-      seed: f.schedule.seed ?? 1,
-      steps: f.schedule.steps,
-      excludedTasks: f.schedule.excludedTasks ?? [],
-    },
+    replayToken: encodeSchedule(schedule),
+    schedule,
     trace: f.run.trace.map((e) => ({ task: e.task, op: e.op, text: e.text, key: e.key ?? null })),
   };
 }
