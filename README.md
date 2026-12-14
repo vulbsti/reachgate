@@ -11,17 +11,16 @@ Drop a 15-line `verify()` check straight into **Vitest** or **`node:test`** (or 
 - **Executable regression tests & visual trace viewer.** Every confirmed failure writes a self-contained `.reachgate/trace.html` swimlane timeline and exports to a runnable `node:test` or Vitest regression test via `reachgate export-test` (or a zero-`reachgate` Promise-gate scaffold with `--standalone`).
 - **Zero runtime dependencies.** Plain Node.js ESM (`>=20`, native `.ts` on Node `22.6+`), complete TypeScript definitions in [`index.d.ts`](index.d.ts).
 
-## Install
+## Install & 1-command setup
 
 ```bash
 npm install -D github:vulbsti/reachgate
+npx reachgate setup
 ```
 
-Or run the CLI globally / from a clone:
+`reachgate setup` detects your test runner (`vitest` or `node:test`), installs the verification skill and common async failure patterns (`SKILL.md` + `PATTERNS.md`), and adds concise verification guidance to `AGENTS.md` / `CLAUDE.md` — without cluttering your repo with toy demo files.
 
-```bash
-git clone https://github.com/vulbsti/reachgate && npm install -g ./reachgate
-```
+After setup, you prompt your coding agent normally (e.g. *"Add autosave to the editor"*). The agent identifies what could go wrong from the user's perspective, reuses your existing test fixtures with `reachgate`, confirms both the fix and normal behavior, and leaves a permanent regression check inside `npm test`.
 
 ## Quickstart (15 lines inside Vitest or `node:test`)
 
@@ -101,11 +100,12 @@ INCOMPLETE  agent orchestrator ref-counted lease handles 2 parallel tools + canc
 ## CLI
 
 ```bash
-reachgate init [--ts]                       # scaffold starter check file + reachgate.config.json
+reachgate setup                             # integrate skill + AGENTS.md into an existing repo (no toy files)
 reachgate run [file]                        # run checks, write .reachgate/report.{json,md} & trace.html
 reachgate diff --base main [file]           # git-native PR behavioral diff (temporary worktree)
 reachgate replay [file] <token|replay.json> # replay one failure deterministically
 reachgate export-test <replay.json>         # generate an executable node:test or Vitest regression test (--standalone for zero-reachgate scaffold)
+reachgate init [--ts]                       # scaffold a standalone starter check file + reachgate.config.json
 ```
 
 ### Exit codes
@@ -134,13 +134,13 @@ Full benchmark table and machine details: [docs/benchmarks.md](docs/benchmarks.m
 
 ## For coding agents
 
-`reachgate` ships a Claude Code / agent skill in [`skills/reachgate/SKILL.md`](skills/reachgate/SKILL.md).
+`reachgate` ships a verification judgment skill and 10-pattern async failure playbook in [`skills/reachgate/SKILL.md`](skills/reachgate/SKILL.md) and [`skills/reachgate/PATTERNS.md`](skills/reachgate/PATTERNS.md).
 
-Add to `AGENTS.md` / `CLAUDE.md`:
+Run `npx reachgate setup` once to install them into your repo and wire `AGENTS.md` / `CLAUDE.md`, or add manually:
 
 ```markdown
-## Before calling an async/state change done
-Run `reachgate run` (and `reachgate diff --base main` on refactors/fixes). Exit 0 is required; exit 3 (`INCOMPLETE`) is not a pass. Turn any confirmed race into a permanent regression test with `reachgate export-test`.
+## Async & Behavioral Verification (reachgate)
+Before finishing async/state/streaming/retry/cancel changes, reuse existing test fixtures via `reachgate/vitest` or `reachgate/node-test` to verify user-visible consequences and confirm normal paths still work. `npm test` / `reachgate run` must pass (exit 3 `INCOMPLETE` is never a pass). On `reachgate diff --base main`, exit 1 means behavior changed — confirm intentional changes on fixes/features instead of reverting them.
 ```
 
 ## Honest limits

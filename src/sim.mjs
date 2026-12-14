@@ -176,9 +176,11 @@ export class SimEngine {
     this.lastTaskId = null;
     this.preemptions = 0;
     this.yieldCount = 0;
+    this.boundaryYieldCount = 0;
     this.concurrentTaskCount = 0;
     this.concurrentBlockSeq = 0;
     this.concurrentBlocks = [];
+    this.nextStreamId = 1;
 
     this.trace = [];
     this.eventHistory = [];
@@ -381,6 +383,32 @@ export class SimEngine {
         });
       },
 
+      /**
+       * Wrap an AsyncIterable (e.g. AI SSE token stream, paginated async iterator) so each
+       * `.next()` pull is a controlled 2-phase async boundary with distinct per-chunk keys.
+       */
+      stream(iterable, { name = 'stream', faults = [], twoPhase = true } = {}) {
+        const streamId = engine.nextStreamId++;
+        return {
+          [Symbol.asyncIterator]() {
+            const rawIter = iterable[Symbol.asyncIterator]();
+            let chunkIdx = 0;
+            const pull = engine._wrapFunction(async () => rawIter.next(), {
+              name,
+              faults,
+              twoPhase,
+              key: (_sid, idx) => `${_sid}:${idx}`,
+              formatArgs: (_sid, idx) => `#${_sid}[${idx}]`,
+            });
+            return {
+              next: () => pull(streamId, chunkIdx++),
+              return: rawIter.return ? (v) => rawIter.return(v) : undefined,
+              throw: rawIter.throw ? (e) => rawIter.throw(e) : undefined,
+            };
+          },
+        };
+      },
+
       /** Pick a value from a finite list; the explorer checks every option. */
       choice(label, options) {
         if (!Array.isArray(options) || options.length === 0) throw new Error(`sim.choice("${label}") needs a non-empty array`);
@@ -407,10 +435,10 @@ export class SimEngine {
 
       /**
        * Record an externally observable state at the current point in the event sequence.
-       * Used by sequence-to-observation behavioral diffing.
+       * Used by sequence-to-observation behavioral diffing. Accepts strings or plain objects/arrays.
        */
       observe(label) {
-        const val = String(label);
+        const val = typeof label === 'string' ? label : canonicalSafe(label);
         engine.outcomes.add(val);
         engine.observations.set(engine._eventKey(), val);
         return val;
@@ -418,19 +446,20 @@ export class SimEngine {
 
       /** Record that this run reached a meaningful outcome (for anti-vacuity). */
       outcome(label) {
-        engine.outcomes.add(String(label));
+        engine.outcomes.add(typeof label === 'string' ? label : canonicalSafe(label));
       },
 
       /** Assert a value is one of `allowed`, AND require every listed outcome to occur in at least one run. */
       expectOutcome(actual, allowed) {
-        const key = String(actual);
-        if (!allowed.includes(actual)) {
+        const key = typeof actual === 'string' ? actual : canonicalSafe(actual);
+        const allowedKeys = allowed.map((a) => (typeof a === 'string' ? a : canonicalSafe(a)));
+        if (!allowedKeys.includes(key)) {
           throw new Error(`Expected outcome to be one of [${allowed.map((x) => brief(x)).join(', ')}], got ${brief(actual)}`);
         }
         engine.outcomes.add(key);
         engine.observations.set(engine._eventKey(), key);
-        if (!engine.expectedOutcomes) engine.expectedOutcomes = new Set(allowed.map(String));
-        else for (const a of allowed) engine.expectedOutcomes.add(String(a));
+        if (!engine.expectedOutcomes) engine.expectedOutcomes = new Set(allowedKeys);
+        else for (const a of allowedKeys) engine.expectedOutcomes.add(a);
       },
 
       /** Keyed deterministic async store (like an in-memory DB / KV / state table). */
@@ -545,18 +574,25 @@ export class SimEngine {
         if (activeEntries.length === 0) return [];
         engine.concurrentTaskCount = Math.max(engine.concurrentTaskCount, activeEntries.length);
         const blockIdx = ++engine.concurrentBlockSeq;
-        const yieldsBefore = engine.yieldCount;
+        const boundaryYieldsBefore = engine.boundaryYieldCount;
 
         engine.activeConcurrent = true;
         const results = new Array(activeEntries.length);
         let uncaught = null;
+        const blockTasks = [];
 
         const promises = activeEntries.map(([name, fn], idx) => {
-          const taskId = `t${idx}:${name}`;
+          const taskId = `t${blockIdx}_${idx}:${name}`;
           const meta = { id: taskId, name, done: false, steps: 0, error: null };
           engine.tasks.set(taskId, meta);
+          blockTasks.push(meta);
           return als.run({ runId: engine.runId, taskId, name }, async () => {
             try {
+              // Yield once before running synchronous task preambles so sync actions
+              // (stop(), cancel(), edit(), dispatch()) naturally interleave at every async boundary.
+              if (activeEntries.length > 1) {
+                await engine._yield({ op: 'start', resource: `task:${name}`, label: 'start' });
+              }
               results[idx] = await fn();
             } catch (err) {
               meta.error = err;
@@ -570,18 +606,19 @@ export class SimEngine {
         try {
           await flushMicrotasks();
 
-          while ([...engine.tasks.values()].some((t) => !t.done)) {
+          while (blockTasks.some((t) => !t.done) || engine.ready.length > 0) {
             if (engine.yieldCount >= engine.maxYields) {
               throw new Error(`Exceeded maxYields (${engine.maxYields}) — possible infinite loop or livelock`);
             }
 
-            const activeTimers = engine.timers.filter((t) => !t.cancelled);
+            const anyTaskPending = blockTasks.some((t) => !t.done);
+            const activeTimers = anyTaskPending ? engine.timers.filter((t) => !t.cancelled) : [];
             const hasReady = engine.ready.length > 0;
             const earliestTimerAt = activeTimers.length ? Math.min(...activeTimers.map((t) => t.at)) : Infinity;
             const dueTimers = activeTimers.filter((t) => t.at === earliestTimerAt);
 
             if (!hasReady && activeTimers.length === 0) {
-              const stuck = [...engine.tasks.values()].filter((t) => !t.done).map((t) => t.name);
+              const stuck = blockTasks.filter((t) => !t.done).map((t) => t.name);
               throw new UncontrolledWaitError(
                 `Task(s) [${stuck.join(', ')}] are waiting on an operation reachgate does not control (an unwrapped timer, network call, or unresolved Promise). Wrap external boundaries with sim.fn(), sim.service(), sim.clock, or pass --capture-globals.`,
                 stuck,
@@ -614,6 +651,7 @@ export class SimEngine {
             engine.yieldCount++;
 
             if (chosen.kind === 'timer') {
+              engine.boundaryYieldCount++;
               const timer = chosen.timer;
               timer.cancelled = true;
               const jumped = timer.at - engine.now;
@@ -628,6 +666,8 @@ export class SimEngine {
               await flushMicrotasks();
             } else {
               const [item] = engine.ready.splice(chosen.index, 1);
+              if (item.op === 'start') engine._pushEvent(`${item.task}:start`);
+              else engine.boundaryYieldCount++;
               const lastStillReady = engine.lastTaskId != null && engine.lastTaskId !== item.taskId && engine.ready.some((r) => r.taskId === engine.lastTaskId);
               if (lastStillReady) engine.preemptions++;
               engine.lastTaskId = item.taskId;
@@ -647,7 +687,7 @@ export class SimEngine {
           engine.concurrentBlocks.push({
             id: `${blockIdx}:${activeEntries.map(([n]) => n).join(',')}`,
             tasks: activeEntries.map(([n]) => n),
-            yields: engine.yieldCount - yieldsBefore,
+            yields: engine.boundaryYieldCount - boundaryYieldsBefore,
           });
         }
 

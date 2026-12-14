@@ -5,7 +5,7 @@
     "memoryGb": 63,
     "os": "linux 6.17.0-1033-oem",
     "node": "v26.9.0",
-    "load": "2.35 1.76 1.31"
+    "load": "1.51 1.41 1.45"
   },
   "rows": [
     {
@@ -15,8 +15,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 4,
-      "engineMs": 8,
-      "wallMs": 66,
+      "engineMs": 7,
+      "wallMs": 46,
       "outcomes": "paid, cancelled"
     },
     {
@@ -25,9 +25,9 @@
       "target": "examples/checkout-race/checks.mjs#fixed",
       "expectExit": 0,
       "verdict": "pass",
-      "schedulesRun": 127,
-      "engineMs": 22,
-      "wallMs": 64,
+      "schedulesRun": 163,
+      "engineMs": 21,
+      "wallMs": 55,
       "outcomes": "paid, cancelled"
     },
     {
@@ -36,9 +36,9 @@
       "target": "examples/checkout-race/checks.mjs#sneaky",
       "expectExit": 1,
       "verdict": "fail",
-      "schedulesRun": 6,
+      "schedulesRun": 24,
       "engineMs": 6,
-      "wallMs": 53,
+      "wallMs": 42,
       "outcomes": "cancelled"
     },
     {
@@ -47,9 +47,9 @@
       "target": "examples/agent-orchestrator/checks.mjs",
       "expectExit": 1,
       "verdict": "fail",
-      "schedulesRun": 8,
-      "engineMs": 11,
-      "wallMs": 52,
+      "schedulesRun": 10,
+      "engineMs": 7,
+      "wallMs": 45,
       "outcomes": "completed, cancelled"
     },
     {
@@ -58,8 +58,8 @@
       "target": "examples/agent-orchestrator/checks.mjs#booleanBug",
       "expectExit": 1,
       "verdict": "fail",
-      "schedulesRun": 43,
-      "engineMs": 13,
+      "schedulesRun": 81,
+      "engineMs": 14,
       "wallMs": 53,
       "outcomes": "completed, cancelled"
     },
@@ -69,9 +69,9 @@
       "target": "examples/agent-orchestrator/checks.mjs#fixed",
       "expectExit": 0,
       "verdict": "pass",
-      "schedulesRun": 42,
-      "engineMs": 10,
-      "wallMs": 50,
+      "schedulesRun": 60,
+      "engineMs": 11,
+      "wallMs": 46,
       "outcomes": "completed, cancelled"
     },
     {
@@ -80,9 +80,9 @@
       "target": "examples/history-loader/checks.mjs#fixed",
       "expectExit": 0,
       "verdict": "pass",
-      "schedulesRun": 6,
+      "schedulesRun": 14,
       "engineMs": 5,
-      "wallMs": 49,
+      "wallMs": 41,
       "outcomes": "busy, error"
     },
     {
@@ -92,8 +92,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 2,
-      "engineMs": 6,
-      "wallMs": 43,
+      "engineMs": 5,
+      "wallMs": 41,
       "outcomes": ""
     },
     {
@@ -102,9 +102,9 @@
       "target": "examples/lease-expiry/checks.mjs#fixed",
       "expectExit": 0,
       "verdict": "pass",
-      "schedulesRun": 14,
-      "engineMs": 7,
-      "wallMs": 41,
+      "schedulesRun": 52,
+      "engineMs": 8,
+      "wallMs": 46,
       "outcomes": "committed, fenced-out, no-lease"
     }
   ]
