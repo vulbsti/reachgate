@@ -4,7 +4,7 @@ Every core guarantee of reachgate 0.2.0 mapped directly to automated tests and b
 
 ## Test & lint status
 
-- `npm test` (`node --test test/*.test.mjs`): **22 tests passing**
+- `npm test` (`node --test test/*.test.mjs`): **26 tests passing**
 - `npm run lint` (`eslint .`): **clean**
 - `npm run bench` (`node bench/run.mjs`): **9 CLI benchmark rows generated** in [docs/benchmarks.md](docs/benchmarks.md)
 

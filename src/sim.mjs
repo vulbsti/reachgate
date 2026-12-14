@@ -40,6 +40,14 @@ export class DeadlockError extends Error {
   }
 }
 
+export class UncontrolledWaitError extends Error {
+  constructor(message, waiting) {
+    super(message);
+    this.name = 'UncontrolledWaitError';
+    this.waiting = waiting;
+  }
+}
+
 export class ReplayDivergedError extends Error {
   constructor(message, { step, expected, offered }) {
     super(message);
@@ -117,9 +125,11 @@ export class SimEngine {
     this.nextCallId = 1;
 
     this.tasks = new Map();
+    this.taskCallSeq = new Map(); // taskId -> per-task boundary call counter for unique replay identity
     this.lastTaskId = null;
     this.preemptions = 0;
     this.yieldCount = 0;
+    this.concurrentTaskCount = 0;
 
     this.trace = [];
     this.eventHistory = [];
@@ -165,9 +175,16 @@ export class SimEngine {
     this.eventHistory.push(tag);
   }
 
-  _yield({ op, resource, label }) {
+  _nextCallSeq(taskId) {
+    const n = (this.taskCallSeq.get(taskId) ?? 0) + 1;
+    this.taskCallSeq.set(taskId, n);
+    return n;
+  }
+
+  _yield({ op, resource, label, seq = null }) {
     if (!this.activeConcurrent) return Promise.resolve({ fault: null });
     const ctx = this._currentTask();
+    const callSeq = seq ?? this._nextCallSeq(ctx.taskId);
     return new Promise((resolve) => {
       this.ready.push({
         id: this.nextYieldId++,
@@ -176,6 +193,7 @@ export class SimEngine {
         op,
         resource,
         label,
+        seq: callSeq,
         resolve,
       });
     });
@@ -194,17 +212,19 @@ export class SimEngine {
       const ctx = engine._currentTask();
       const callTag = `${name}(${argSummary})`;
       const callId = engine.nextCallId++;
+      const callSeq = engine._nextCallSeq(ctx.taskId);
       engine.startedCalls.set(callId, { label: callTag, name, settled: false });
 
       try {
         // Phase 1: yield before request reaches the remote boundary
-        await engine._yield({ op: 'write', resource, label: `${name}(request)` });
+        await engine._yield({ op: 'write', resource, label: `${name}(request)`, seq: callSeq });
 
         if (faults.includes('error')) {
           const fIdx = engine.policy.choose({
             kind: 'fault',
             faultType: 'error',
             label: `${name}:error`,
+            seq: callSeq,
             options: ['ok', 'error'],
             count: 2,
             preemptions: engine.preemptions,
@@ -218,11 +238,11 @@ export class SimEngine {
         }
 
         const result = await fn(...args);
-        engine._log({ task: ctx.name, taskId: ctx.taskId, op: 'service', resource, text: `${callTag} → ${brief(result)}` });
+        engine._log({ task: ctx.name, taskId: ctx.taskId, op: 'service', resource, serviceCall: name, argsSummary: argSummary, text: `${callTag} → ${brief(result)}` });
 
         // Phase 2: yield AFTER remote side effect happened, BEFORE caller receives the reply
         if (twoPhase) {
-          await engine._yield({ op: 'write', resource, label: `${name}(reply)` });
+          await engine._yield({ op: 'write', resource, label: `${name}(reply)`, seq: callSeq });
         }
 
         if (faults.includes('timeout')) {
@@ -230,6 +250,7 @@ export class SimEngine {
             kind: 'fault',
             faultType: 'timeout',
             label: `${name}:timeout`,
+            seq: callSeq,
             options: ['ok', 'timeout'],
             count: 2,
             preemptions: engine.preemptions,
@@ -244,6 +265,7 @@ export class SimEngine {
               resource,
               postEffectTimeout: true,
               serviceCall: name,
+              argsSummary: argSummary,
               text: `${name} TIMED OUT on caller (after ${name} already processed it!)`,
             });
             throw new TimeoutError(`${name} timed out`);
@@ -445,6 +467,7 @@ export class SimEngine {
 
         const activeEntries = entries.filter(([name]) => !engine.policy.excludedTasks?.has(name));
         if (activeEntries.length === 0) return [];
+        engine.concurrentTaskCount = Math.max(engine.concurrentTaskCount, activeEntries.length);
 
         engine.activeConcurrent = true;
         const results = new Array(activeEntries.length);
@@ -481,7 +504,10 @@ export class SimEngine {
 
             if (!hasReady && activeTimers.length === 0) {
               const stuck = [...engine.tasks.values()].filter((t) => !t.done).map((t) => t.name);
-              throw new DeadlockError(`Deadlock: task(s) [${stuck.join(', ')}] are still waiting, but nothing can wake them`, stuck);
+              throw new UncontrolledWaitError(
+                `Task(s) [${stuck.join(', ')}] are waiting on an operation reachgate does not control (an unwrapped timer, network call, or unresolved Promise). Wrap external boundaries with sim.fn(), sim.service(), sim.clock, or pass --capture-globals.`,
+                stuck,
+              );
             }
 
             const candidates = [
@@ -496,8 +522,8 @@ export class SimEngine {
                 kind: 'schedule',
                 candidates: candidates.map((c) =>
                   c.kind === 'yield'
-                    ? { taskId: c.item.taskId, task: c.item.task, op: c.item.op, resource: c.item.resource, label: c.item.label }
-                    : { taskId: `timer:${c.timer.id}`, task: 'clock', op: 'timer', resource: 'clock', label: c.timer.label },
+                    ? { taskId: c.item.taskId, task: c.item.task, op: c.item.op, resource: c.item.resource, label: c.item.label, seq: c.item.seq }
+                    : { taskId: `timer:${c.timer.id}`, task: 'clock', op: 'timer', resource: 'clock', label: c.timer.label, seq: c.timer.id },
                 ),
                 count: candidates.length,
                 lastTaskId: engine.lastTaskId,
@@ -571,15 +597,19 @@ export async function runOnce(fn, policy, options = {}) {
     unsettledCalls,
     preemptions: engine.preemptions,
     yields: engine.yieldCount,
+    concurrentTaskCount: engine.concurrentTaskCount,
     tasks: [...engine.tasks.values()].map((t) => t.name),
   };
 }
 
 /**
- * Inspect a failing trace and return a crisp 1-line plain-English root-cause hint
- * when a classic concurrency/distributed pattern is detected (TOCTOU, post-effect timeout, deadlock).
+ * Inspect a failing trace and return a crisp, strictly evidence-based 1-line summary
+ * of the observed pattern (never invents causes beyond what was actually recorded).
  */
 export function diagnoseFailure(run) {
+  if (run.error instanceof UncontrolledWaitError) {
+    return `Task(s) [${run.error.waiting.join(', ')}] waited on an async operation outside reachgate's control (unwrapped timer/I/O or an unresolved Promise).`;
+  }
   if (run.error instanceof DeadlockError) {
     return `Tasks [${run.error.waiting.join(', ')}] got stuck waiting with nothing left to resume them.`;
   }
@@ -591,13 +621,16 @@ export function diagnoseFailure(run) {
   const timeoutIdx = trace.findIndex((e) => e.postEffectTimeout);
   if (timeoutIdx !== -1) {
     const t = trace[timeoutIdx];
-    const laterSameService = trace.slice(timeoutIdx + 1).find((e) => e.op === 'service' && e.text.startsWith(t.serviceCall));
+    const laterSameService = trace.slice(timeoutIdx + 1).find((e) => e.op === 'service' && e.serviceCall === t.serviceCall);
     if (laterSameService) {
-      return `${t.serviceCall} timed out AFTER already running remotely, and ${laterSameService.task}() called it again without reusing the same idempotency guard.`;
+      const sameArgs = t.argsSummary != null && laterSameService.argsSummary === t.argsSummary;
+      return sameArgs
+        ? `Observed: ${t.serviceCall} timed out after running remotely, and ${laterSameService.task}() called ${t.serviceCall} again with the same arguments.`
+        : `Observed: ${t.serviceCall} timed out after running remotely, and ${laterSameService.task}() called ${t.serviceCall} again with different arguments.`;
     }
     const laterWrite = trace.slice(timeoutIdx + 1).find((e) => e.op === 'write' && e.taskId !== t.taskId);
     if (laterWrite) {
-      return `${t.serviceCall} timed out AFTER already running remotely, and ${laterWrite.task}() changed "${laterWrite.key}" without reconciling the remote side effect.`;
+      return `Observed: ${t.serviceCall} timed out after running remotely, then ${laterWrite.task}() wrote "${laterWrite.key}".`;
     }
   }
 
@@ -615,7 +648,7 @@ export function diagnoseFailure(run) {
       }
       const hit = wroteAfterRead.get(`${e.taskId}|${e.key}`);
       if (hit) {
-        return `Stale-read race (TOCTOU): ${hit.readEvent.task}() and ${hit.writer.task}() both acted on "${e.key}" before seeing each other's update.`;
+        return `Observed stale-read overlap: ${hit.readEvent.task}() read "${e.key}", ${hit.writer.task}() wrote "${e.key}", then ${e.task}() wrote "${e.key}".`;
       }
     }
   }
@@ -625,7 +658,7 @@ export function diagnoseFailure(run) {
     if (e.op === 'read' && e.key) {
       const prev = concurrentReads.get(e.key);
       if (prev && prev.taskId !== e.taskId) {
-        return `Concurrent stale-read race: ${prev.task}() and ${e.task}() both read "${e.key}" before either updated it.`;
+        return `Observed overlapping reads: ${prev.task}() and ${e.task}() both read "${e.key}" before either wrote to it.`;
       }
       concurrentReads.set(e.key, e);
     }

@@ -4,7 +4,7 @@
 //      regressions even when no bug-specific assertion was written).
 //   2. diffGit({ baseRef, file, cwd, options }) — runs the suite at <baseRef> in a clean temporary
 //      git worktree and compares against the current working tree (no committed baseline file needed).
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -76,9 +76,9 @@ export async function compareBehavioralDiff(name, baseResult, headFn, options = 
   );
 
   const hasFailure = Boolean(headResult.failure) || lostOutcomes.length > 0 || behaviorChanges.length > 0 || stillMissingExpected.length > 0;
-  const verdict = hasFailure
-    ? 'fail'
-    : (headResult.verdict === 'incomplete' && recoveredOutcomes.length === 0 ? 'incomplete' : 'pass');
+  // Never erase an incomplete search verdict just because a saved witness recovered:
+  // confirmed violation -> FAIL; incomplete head search -> INCOMPLETE; clean completion -> PASS.
+  const verdict = hasFailure ? 'fail' : headResult.verdict === 'incomplete' ? 'incomplete' : 'pass';
 
   const diff = {
     name,
@@ -118,6 +118,21 @@ export async function diffGit({ baseRef = 'HEAD', file, cwd = process.cwd(), loa
     throw new Error(`could not create git worktree for "${baseRef}": ${(addRes.stderr ?? '').trim()}`);
   }
 
+  // Link the repository's node_modules into the temporary worktree so bare package imports
+  // (including `import ... from 'reachgate'` and project dependencies) resolve cleanly.
+  const repoNodeModules = join(repoRoot, 'node_modules');
+  const tmpNodeModules = join(tmpDir, 'node_modules');
+  let linkedNodeModules = false;
+  const warnings = [];
+  if (existsSync(repoNodeModules) && !existsSync(tmpNodeModules)) {
+    symlinkSync(repoNodeModules, tmpNodeModules, 'junction');
+    linkedNodeModules = true;
+    const depDiff = spawnSync('git', ['diff', '--name-only', baseRef, '--', 'package.json', 'package-lock.json'], { cwd: repoRoot, encoding: 'utf8' });
+    if (depDiff.status === 0 && depDiff.stdout.trim()) {
+      warnings.push(`dependencies may differ from ${baseRef} (${depDiff.stdout.trim().split('\n').join(', ')} changed); using working tree node_modules`);
+    }
+  }
+
   try {
     const baseFile = join(tmpDir, relFile);
     const baseChecks = await loadChecks(baseFile, tmpDir);
@@ -129,7 +144,6 @@ export async function diffGit({ baseRef = 'HEAD', file, cwd = process.cwd(), loa
     for (const headCheck of headChecks) {
       const baseCheck = baseByName.get(headCheck.name);
       if (!baseCheck) {
-        // Brand-new check added in this PR — run normal exploration!
         const r = await exploreSchedules(headCheck.fn, { ...options, ...headCheck.options });
         diffs.push({
           name: headCheck.name,
@@ -163,8 +177,12 @@ export async function diffGit({ baseRef = 'HEAD', file, cwd = process.cwd(), loa
       ok: verdict === 'pass',
       diffs,
       removedChecks,
+      warnings,
     };
   } finally {
+    if (linkedNodeModules && existsSync(tmpNodeModules)) {
+      try { unlinkSync(tmpNodeModules); } catch { /* ignore */ }
+    }
     spawnSync('git', ['worktree', 'remove', '--force', tmpDir], { cwd: repoRoot, encoding: 'utf8' });
     rmSync(tmpDir, { recursive: true, force: true });
   }

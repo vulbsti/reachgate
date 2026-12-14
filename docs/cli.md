@@ -35,9 +35,11 @@ Semantic replay checks that every recorded decision step is still offered by the
 - Exit `1`: schedule replayed cleanly and no longer fails (bug fixed).
 - Exit `3`: replay diverged (code no longer offers a recorded step).
 
-### `reachgate export-test <replay.json> [--format node|vitest] [--out FILE]`
+### `reachgate export-test <replay.json> [--format node|vitest] [--standalone] [--out FILE]`
 
-Generates a standalone, zero-`reachgate`-dependency `node:test` or Vitest regression test from a saved replay file. Prints to stdout unless `--out FILE` is passed.
+Generates a regression test from a saved replay file:
+- **Default (`replay` mode):** emits an executable `node:test` or Vitest test that replays the exact saved semantic schedule against the check (fails while the bug is present; passes once fixed).
+- **`--standalone`:** emits a zero-`reachgate`-dependency Promise-gate scaffold that intentionally calls `assert.fail` / `expect.fail` until wired to your service calls (never silently passes green on broken code).
 
 ### `reachgate init [--ts] [--force]`
 

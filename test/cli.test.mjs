@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { main as cliMain } from '../src/cli.mjs';
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname);
@@ -49,13 +50,18 @@ test('CLI exit codes: 0 pass, 1 fail, 2 usage, 3 incomplete', async () => {
     assert.equal(repDiv.code, 3);
     assert.match(repDiv.out, /Replay diverged/);
 
-    // export-test writes a standalone regression test
+    // export-test writes an executable replay test by default and a failing scaffold with --standalone
     const exportedPath = join(dir, 'exported.test.mjs');
     const exp = await runCli(['export-test', replayFile, '--format', 'vitest', '--out', exportedPath]);
     assert.equal(exp.code, 0);
     const exportedCode = readFileSync(exportedPath, 'utf8');
     assert.match(exportedCode, /from 'vitest'/);
-    assert.match(exportedCode, /createStepGate/);
+    assert.match(exportedCode, /assertVerified/);
+
+    const scaffoldPath = join(dir, 'scaffold.test.mjs');
+    const expScaffold = await runCli(['export-test', replayFile, '--standalone', '--out', scaffoldPath]);
+    assert.equal(expScaffold.code, 0);
+    assert.match(readFileSync(scaffoldPath, 'utf8'), /assert\.fail/);
 
     // 2: usage error
     const usage = await runCli(['--unknown-flag']);
@@ -91,6 +97,28 @@ test('CLI init scaffolds starter checks and config (JS and --ts)', async () => {
     const rTs = await runCli(['init', '--ts', '--force'], dir);
     assert.equal(rTs.code, 0);
     assert.ok(existsSync(join(dir, 'reachgate.checks.ts')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --json isolates stdout from application console.log so output stays valid JSON', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-json-'));
+  try {
+    const file = join(dir, 'noisy.checks.mjs');
+    writeFileSync(
+      file,
+      `export default async function noisy(sim) {\n  console.log('NOISY APP LOG THAT WOULD BREAK JSON');\n  const x = sim.choice('x', ['a', 'b']);\n  sim.outcome(x);\n}\n`,
+    );
+    const r = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, 'bin', 'reachgate.mjs'), 'run', file, '--json', '--no-coverage', '--out', join(dir, 'out')],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    assert.equal(r.status, 0, `stderr=${r.stderr}`);
+    const parsed = JSON.parse(r.stdout);
+    assert.equal(parsed.verdict, 'pass');
+    assert.match(r.stderr, /NOISY APP LOG/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

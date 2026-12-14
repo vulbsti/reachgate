@@ -10,9 +10,10 @@ export function exitCodeOf(verdict) {
 }
 
 export function encodeSchedule(schedule) {
+  const seed = schedule.seed ?? 1;
   const payload = schedule.steps
-    ? { steps: schedule.steps, excludedTasks: schedule.excludedTasks ?? [] }
-    : { choices: schedule.choices ?? [], excludedTasks: schedule.excludedTasks ?? [] };
+    ? { seed, steps: schedule.steps, excludedTasks: schedule.excludedTasks ?? [] }
+    : { seed, choices: schedule.choices ?? [], excludedTasks: schedule.excludedTasks ?? [] };
   return Buffer.from(JSON.stringify(payload)).toString('base64url');
 }
 
@@ -158,6 +159,9 @@ export function formatDiff(name, diff) {
     for (const reason of diff.head.incompleteReasons ?? []) {
       L.push(`  Could not finish checking: ${reason}.`);
     }
+    if (diff.recoveredOutcomes.length) {
+      L.push(`  Note: ${diff.recoveredOutcomes.length} outcome(s) still reproduced via base's saved schedule (${diff.recoveredOutcomes.join(', ')}), but the remaining space was not checked.`);
+    }
     return L.join('\n');
   }
 
@@ -236,6 +240,7 @@ export function replayArtifact(name, source, result) {
     reproducible: f.reproducible,
     replayToken: encodeSchedule(f.schedule),
     schedule: {
+      seed: f.schedule.seed ?? 1,
       steps: f.schedule.steps,
       excludedTasks: f.schedule.excludedTasks ?? [],
     },

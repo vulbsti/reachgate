@@ -131,7 +131,12 @@ export class FixedAgentOrchestrator {
     });
     if (!acquired) return 'skipped';
 
-    await this.tools.exec(jobId, command);
+    let execErr = null;
+    try {
+      await this.tools.exec(jobId, command);
+    } catch (err) {
+      execErr = err;
+    }
 
     const outcome = await this.db.atomic(jobId, (cur) => {
       if (!cur) return { result: 'missing' };
@@ -143,7 +148,7 @@ export class FixedAgentOrchestrator {
         return { next: { ...cur, inFlightCount: remaining }, result: 'waiting-others' };
       }
       if (remaining === 0) {
-        return { next: { ...cur, inFlightCount: 0, status: 'completed' }, result: 'completed' };
+        return { next: { ...cur, inFlightCount: 0, status: execErr ? 'failed' : 'completed' }, result: execErr ? 'failed' : 'completed' };
       }
       return { next: { ...cur, inFlightCount: remaining }, result: 'running' };
     });

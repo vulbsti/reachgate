@@ -73,10 +73,12 @@ export interface SemanticStep {
   task?: string;
   op?: string;
   label: string;
+  seq?: number;
   option?: string;
 }
 
 export interface SemanticSchedule {
+  seed?: number;
   steps?: SemanticStep[];
   choices?: number[];
   excludedTasks?: string[];
@@ -186,6 +188,9 @@ export class TimeoutError extends Error {
 export class DeadlockError extends Error {
   waiting: string[];
 }
+export class UncontrolledWaitError extends Error {
+  waiting: string[];
+}
 export class ReplayDivergedError extends Error {
   step: number;
   expected: string;
@@ -204,7 +209,11 @@ export function assertVerified(name: string, fn: (sim: SimHandle) => Promise<voi
 export function defineCheck(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): CheckDescriptor;
 export function defineSuite(checks: CheckDescriptor[] | Record<string, ((sim: SimHandle) => Promise<void> | void) | CheckDescriptor>): CheckDescriptor[];
 export function compareBehavioralDiff(name: string, baseResult: VerifyResult, headFn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<BehavioralDiff>;
-export function exportTest(name: string, resultOrReplay: VerifyResult | Record<string, any>, options?: { format?: 'node' | 'vitest' }): string;
+export function exportTest(
+  name: string,
+  resultOrReplay: VerifyResult | Record<string, any>,
+  options?: { format?: 'node' | 'vitest'; mode?: 'auto' | 'replay' | 'standalone'; source?: string; reachgateImport?: string },
+): string;
 export function renderTraceHtml(results: VerifyResult[], options?: { title?: string }): string;
 export function encodeSchedule(schedule: SemanticSchedule): string;
 export function decodeSchedule(token: string): SemanticSchedule;

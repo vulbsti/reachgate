@@ -5,7 +5,7 @@
     "memoryGb": 63,
     "os": "linux 6.17.0-1033-oem",
     "node": "v26.9.0",
-    "load": "1.85 1.50 1.33"
+    "load": "1.93 1.52 1.38"
   },
   "rows": [
     {
@@ -16,7 +16,7 @@
       "verdict": "fail",
       "schedulesRun": 4,
       "engineMs": 6,
-      "wallMs": 45,
+      "wallMs": 43,
       "outcomes": "paid, cancelled"
     },
     {
@@ -27,7 +27,7 @@
       "verdict": "pass",
       "schedulesRun": 127,
       "engineMs": 15,
-      "wallMs": 55,
+      "wallMs": 52,
       "outcomes": "paid, cancelled"
     },
     {
@@ -37,8 +37,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 6,
-      "engineMs": 4,
-      "wallMs": 40,
+      "engineMs": 5,
+      "wallMs": 39,
       "outcomes": "cancelled"
     },
     {
@@ -48,8 +48,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 8,
-      "engineMs": 7,
-      "wallMs": 46,
+      "engineMs": 6,
+      "wallMs": 43,
       "outcomes": "completed, cancelled"
     },
     {
@@ -59,8 +59,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 43,
-      "engineMs": 10,
-      "wallMs": 52,
+      "engineMs": 9,
+      "wallMs": 46,
       "outcomes": "completed, cancelled"
     },
     {
@@ -71,7 +71,7 @@
       "verdict": "pass",
       "schedulesRun": 42,
       "engineMs": 8,
-      "wallMs": 50,
+      "wallMs": 43,
       "outcomes": "completed, cancelled"
     },
     {
@@ -82,7 +82,7 @@
       "verdict": "pass",
       "schedulesRun": 6,
       "engineMs": 4,
-      "wallMs": 42,
+      "wallMs": 48,
       "outcomes": "busy, error"
     },
     {
@@ -92,8 +92,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 2,
-      "engineMs": 6,
-      "wallMs": 44,
+      "engineMs": 5,
+      "wallMs": 46,
       "outcomes": ""
     },
     {
@@ -103,8 +103,8 @@
       "expectExit": 0,
       "verdict": "pass",
       "schedulesRun": 14,
-      "engineMs": 4,
-      "wallMs": 39,
+      "engineMs": 5,
+      "wallMs": 44,
       "outcomes": "committed, fenced-out, no-lease"
     }
   ]

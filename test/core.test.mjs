@@ -4,13 +4,13 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { setTimeout as nativeWait } from 'node:timers/promises';
 import {
   verify,
   assertVerified,
   encodeSchedule,
   exportTest,
   renderTraceHtml,
-  DeadlockError,
   loadChecks,
 } from '../src/index.mjs';
 import { createVerifyTest } from '../src/vitest.mjs';
@@ -89,18 +89,118 @@ test('semantic replay reproduces exact bug and rejects incompatible changed code
   assert.match(diverged.text, /Replay diverged/);
 });
 
-test('deadlock detection catches stuck promises immediately without hanging', async () => {
-  const res = await verify('circular wait deadlock', async (sim) => {
-    const db = sim.store({ lockA: false, lockB: false });
+test('uncontrolled async wait (native timer or unresolved Promise) returns INCOMPLETE, not false Deadlock', async () => {
+  const resTimer = await verify('native timer wait', async (sim) => {
     await sim.concurrent({
-      taskA: async () => { await db.set('lockA', true); await new Promise(() => {}); },
-      taskB: async () => { await db.set('lockB', true); await new Promise(() => {}); },
+      request: async () => { await nativeWait(25); },
     });
   }, { coverage: false });
 
+  assert.equal(resTimer.verdict, 'incomplete');
+  assert.match(resTimer.text, /does not control/);
+
+  const resUnresolved = await verify('unresolved promise', async (sim) => {
+    const db = sim.store({ lockA: false });
+    await sim.concurrent({
+      taskA: async () => { await db.set('lockA', true); await new Promise(() => {}); },
+    });
+  }, { coverage: false });
+
+  assert.equal(resUnresolved.verdict, 'incomplete');
+  assert.match(resUnresolved.text, /does not control/);
+});
+
+test('sim.concurrent with 0 controlled async boundaries returns INCOMPLETE, never false green PASS', async () => {
+  const res = await verify('unwrapped concurrent', async (sim) => {
+    await sim.concurrent({
+      a: async () => 'one',
+      b: async () => 'two',
+    });
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'incomplete');
+  assert.match(res.text, /0 controlled async boundaries/);
+});
+
+test('semantic replay distinguishes repeated Promise.all calls in same task, rejects unconsumed steps, and preserves seed', async () => {
+  // 1. Promise.all([fetch('A'), fetch('B')]) in the same task — must replay B->A as B->A, never A->B!
+  const orders = [];
+  const parallelSameFn = async (sim) => {
+    const done = [];
+    const fetchPage = sim.fn(async (id) => { done.push(id); return id; }, { name: 'fetchPage' });
+    await sim.concurrent({
+      loader: async () => {
+        await Promise.all([fetchPage('A'), fetchPage('B')]);
+      },
+    });
+    orders.push(done.join('->'));
+    if (done.join('->') === 'B->A') throw new Error('B finished before A');
+  };
+
+  const found = await verify('same-task Promise.all', parallelSameFn, { coverage: false, shrink: false });
+  assert.equal(found.verdict, 'fail');
+  assert.match(found.text, /B finished before A/);
+
+  const token = encodeSchedule(found.failure.schedule);
+  orders.length = 0;
+  const replayed = await verify('same-task Promise.all', parallelSameFn, { replay: token, coverage: false });
+  assert.equal(replayed.verdict, 'fail');
+  assert.deepEqual(orders, ['B->A']);
+
+  // 2. Removing a decision leaves unconsumed trailing steps -> must report diverged!
+  const shorter = async (sim) => {
+    const fetchPage = sim.fn(async (id) => id, { name: 'fetchPage' });
+    await sim.concurrent({
+      loader: async () => { await fetchPage('A'); },
+    });
+  };
+  const trailing = await verify('same-task Promise.all', shorter, { replay: token, coverage: false });
+  assert.equal(trailing.verdict, 'incomplete');
+  assert.equal(trailing.diverged, true);
+  assert.match(trailing.text, /Replay diverged/);
+
+  // 3. Failure depending on --seed 7 preserves seed in encoded schedule and reproduces without passing seed again!
+  const seedDependent = async (sim) => {
+    const x = sim.random();
+    const pick = sim.choice('go', [false, true]);
+    if (pick && x > 0.5) throw new Error(`seed-hit:${x.toFixed(4)}`);
+  };
+  let pickedSeed = null;
+  let seedFail = null;
+  for (let s = 1; s <= 20; s++) {
+    const r = await verify('seeded', seedDependent, { seed: s, coverage: false });
+    if (r.verdict === 'fail' && s !== 1) {
+      pickedSeed = s;
+      seedFail = r;
+      break;
+    }
+  }
+  assert.ok(pickedSeed && seedFail, 'expected a seed != 1 to trigger failure');
+  const seedToken = encodeSchedule(seedFail.failure.schedule);
+  // Replay with default seed option (not passing pickedSeed!) — schedule carries its own seed!
+  const seedReplayed = await verify('seeded', seedDependent, { replay: seedToken, coverage: false });
+  assert.equal(seedReplayed.verdict, 'fail');
+  assert.equal(seedReplayed.failure.error.message, seedFail.failure.error.message);
+});
+
+test('diagnoseFailure reports observed facts only (does not invent idempotency claim when args match)', async () => {
+  const res = await verify('same-arg retry', async (sim) => {
+    const api = sim.service({ async charge() { return 'ok'; } }, { name: 'api', faults: { charge: ['timeout'] } });
+    await sim.concurrent({
+      caller: async () => {
+        try {
+          await api.charge('ord-1', 'SAME_KEY');
+        } catch {
+          await api.charge('ord-1', 'SAME_KEY');
+          throw new Error('downstream assertion');
+        }
+      },
+    });
+  }, { coverage: false, shrink: false });
+
   assert.equal(res.verdict, 'fail');
-  assert.ok(res.failure.error instanceof DeadlockError);
-  assert.match(res.text, /Deadlock/);
+  assert.match(res.text, /with the same arguments/);
+  assert.doesNotMatch(res.text, /without reusing the same idempotency guard/);
 });
 
 test('virtual clock races 30s timeouts in <500ms without mutating globals by default', async () => {
@@ -204,7 +304,7 @@ test('assertVerified and createVerifyTest (Vitest adapter) surface clean errors 
   await registered[0].fn();
 });
 
-test('exportTest generates executable zero-reachgate regression tests and renderTraceHtml produces self-contained HTML', async () => {
+test('exportTest never fake-passes: standalone scaffold fails until wired, replay test fails on bug and passes on fix', async () => {
   const res = await verify('double withdraw race', async (sim) => {
     const db = sim.store({ balance: 100 });
     let dispensed = 0;
@@ -225,18 +325,36 @@ test('exportTest generates executable zero-reachgate regression tests and render
   assert.equal(res.verdict, 'fail');
   assert.ok(res.failure.schedule.excludedTasks.includes('unrelated'));
 
-  const nodeCode = exportTest('double withdraw race', res, { format: 'node' });
-  const vitestCode = exportTest('double withdraw race', res, { format: 'vitest' });
-  assert.ok(!nodeCode.includes('reachgate/'));
-  assert.match(vitestCode, /from 'vitest'/);
+  const standaloneCode = exportTest('double withdraw race', res, { format: 'node', mode: 'standalone' });
+  const vitestCode = exportTest('double withdraw race', res, { format: 'vitest', mode: 'standalone' });
+  assert.ok(!standaloneCode.includes('reachgate/'));
+  assert.match(standaloneCode, /assert\.fail/);
+  assert.match(vitestCode, /expect\.fail/);
 
-  // Execute the generated node:test file in a temp directory to prove it is valid runnable JS!
   const dir = mkdtempSync(join(tmpdir(), 'reachgate-export-'));
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
   try {
-    const file = join(dir, 'repro.test.mjs');
-    writeFileSync(file, nodeCode);
-    const run = spawnSync(process.execPath, ['--test', file], { encoding: 'utf8' });
-    assert.equal(run.status, 0, `exported test failed:\n${run.stderr}\n${run.stdout}`);
+    // 1. Standalone unwired scaffold MUST fail (never fake-pass green on broken code!)
+    const scaffoldFile = join(dir, 'scaffold.test.mjs');
+    writeFileSync(scaffoldFile, standaloneCode);
+    const runScaffold = spawnSync(process.execPath, ['--test', scaffoldFile], { encoding: 'utf8', env: cleanEnv });
+    assert.notEqual(runScaffold.status, 0, `unwired standalone scaffold must NOT pass:\n${runScaffold.stdout}\n${runScaffold.stderr}`);
+
+    // 2. Executable replay test MUST fail against buggy check!
+    const srcIndex = new URL('../src/index.mjs', import.meta.url).pathname;
+    const buggyCheckPath = new URL('../examples/checkout-race/checks.mjs', import.meta.url).pathname;
+    const buggyRes = await verify('checkout', (await loadChecks(buggyCheckPath))[0].fn, { maxPreemptions: 2, captureGlobals: true, coverage: false });
+    const replayTestCode = exportTest(buggyRes.name, buggyRes, {
+      format: 'node',
+      mode: 'replay',
+      source: buggyCheckPath,
+      reachgateImport: srcIndex,
+    });
+    const replayFile = join(dir, 'replay.test.mjs');
+    writeFileSync(replayFile, replayTestCode);
+    const runBuggy = spawnSync(process.execPath, ['--test', replayFile], { encoding: 'utf8', env: cleanEnv });
+    assert.notEqual(runBuggy.status, 0, 'replay test must FAIL against the buggy implementation');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

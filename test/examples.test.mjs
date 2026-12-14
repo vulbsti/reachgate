@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { verify, compareBehavioralDiff } from '../src/index.mjs';
 import buggyCheckout, { fixed as fixedCheckout, sneaky as sneakyCheckout } from '../examples/checkout-race/checks.mjs';
 import buggyOrch, { booleanBug as booleanOrch, fixed as fixedOrch } from '../examples/agent-orchestrator/checks.mjs';
+import { FixedAgentOrchestrator, createToolRunner } from '../examples/agent-orchestrator/orchestrator.mjs';
 import buggyHistory, { fixed as fixedHistory } from '../examples/history-loader/checks.mjs';
 import buggyLease, { fixed as fixedLease } from '../examples/lease-expiry/checks.mjs';
 
@@ -10,7 +11,7 @@ test('example: checkout-race catches timeout double-charge, fixed passes, sneaky
   const rBug = await verify(buggyCheckout.name, buggyCheckout.fn, { ...buggyCheckout.options, coverage: false });
   assert.equal(rBug.verdict, 'fail');
   assert.match(rBug.text, /double charge/);
-  assert.match(rBug.text, /timed out AFTER already running remotely/);
+  assert.match(rBug.text, /timed out after running remotely/);
 
   const rFix = await verify(fixedCheckout.name, fixedCheckout.fn, { ...fixedCheckout.options, coverage: true });
   assert.equal(rFix.verdict, 'pass');
@@ -42,6 +43,30 @@ test('example: agent-orchestrator catches both naive TOCTOU and subtle 2-tool bo
   const rFix = await verify(fixedOrch.name, fixedOrch.fn, { ...fixedOrch.options, coverage: false });
   assert.equal(rFix.verdict, 'pass');
   assert.deepEqual(Object.keys(rFix.outcomes).sort(), ['cancelled', 'completed']);
+
+  // Also prove FixedAgentOrchestrator releases inFlightCount and completes cleanup when a tool throws!
+  const rThrow = await verify('fixed orchestrator handles throwing tool during cancel', async (sim) => {
+    const db = sim.store({ 'job-1': { id: 'job-1', status: 'running', workspace: 'active' } });
+    const raw = createToolRunner();
+    const tools = sim.service(raw, { name: 'tools', faults: { exec: ['error'] }, key: (id) => id });
+    const orch = new FixedAgentOrchestrator(db, tools);
+
+    await sim.concurrent({
+      tool1: () => orch.runTool('job-1', 'cmd-1'),
+      tool2: () => orch.runTool('job-1', 'cmd-2'),
+      cancel: () => orch.cancelJob('job-1'),
+    });
+
+    const job = db.peek('job-1');
+    assert.equal(raw.hadWriteAfterCleanup(), false);
+    assert.equal(job.inFlightCount ?? 0, 0, `leaked inFlightCount = ${job.inFlightCount}`);
+    if (job.cancelRequested) {
+      assert.equal(job.status, 'cancelled');
+      assert.equal(job.workspace, 'cleaned');
+    }
+    sim.expectOutcome(job.status, ['completed', 'failed', 'cancelled']);
+  }, { maxPreemptions: 1, maxFaultsPerRun: 1, maxSchedules: 3000, coverage: false });
+  assert.equal(rThrow.verdict, 'pass');
 });
 
 test('example: history-loader sequence diff catches both reconnect bugs without invariants', async () => {

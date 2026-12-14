@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,13 +11,17 @@ import { BuggyHistoryLoader, FixedHistoryLoader } from '../examples/history-load
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname);
 
-test('compareBehavioralDiff passes identical code even with expectOutcome + tight maxSchedules: 1', async () => {
+test('compareBehavioralDiff never erases INCOMPLETE when maxSchedules cuts search short (even if witnesses recover)', async () => {
   const three = async (sim) => sim.expectOutcome(sim.choice('state', ['a', 'b', 'c']), ['a', 'b', 'c']);
   const base = await verify('identical code', three, { coverage: false });
   assert.equal(base.verdict, 'pass');
 
+  // With maxSchedules: 1, witnesses b and c recover (not reported as lost!),
+  // BUT the overall verdict MUST remain 'incomplete' because unexplored paths could hold bugs!
   const diff = await compareBehavioralDiff('identical code', base, three, { maxSchedules: 1, coverage: false });
-  assert.equal(diff.ok, true);
+  assert.equal(diff.verdict, 'incomplete');
+  assert.equal(diff.ok, false);
+  assert.equal(diff.lostOutcomes.length, 0);
   assert.deepEqual(diff.recoveredOutcomes.sort(), ['b', 'c']);
 });
 
@@ -48,7 +52,7 @@ test('sequence->observation diff catches BOTH history-loader race bugs with zero
   assert.ok(diff.behaviorChanges.some((c) => c.before === 'error' && c.after === 'idle'));
 });
 
-test('git-native `reachgate diff --base main` detects behavioral regressions in a real git repo and cleans up worktree', async () => {
+test('git-native `reachgate diff --base main` resolves bare `reachgate` package imports in an installed external repo', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reachgate-gitdiff-'));
   const git = (...args) => {
     const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
@@ -61,13 +65,18 @@ test('git-native `reachgate diff --base main` detects behavioral regressions in 
     git('config', 'user.email', 'test@example.com');
     git('config', 'user.name', 'Test');
 
-    const indexPath = join(REPO_ROOT, 'src', 'index.mjs');
+    // Simulate a normal `npm install -D reachgate` project where checks import `'reachgate'` by package name!
+    mkdirSync(join(dir, 'node_modules'), { recursive: true });
+    symlinkSync(REPO_ROOT, join(dir, 'node_modules', 'reachgate'), 'junction');
+    writeFileSync(join(dir, '.gitignore'), 'node_modules/\n.reachgate/\n');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'ext-app', type: 'module' }, null, 2) + '\n');
+
     const loaderPath = join(REPO_ROOT, 'examples', 'history-loader', 'loader.mjs');
 
-    // Commit fixed version on main
+    // Commit fixed version on main (importing bare 'reachgate'!)
     writeFileSync(
       join(dir, 'checks.mjs'),
-      `import { defineCheck } from ${JSON.stringify(indexPath)};
+      `import { defineCheck } from 'reachgate';
 import { FixedHistoryLoader } from ${JSON.stringify(loaderPath)};
 
 export default defineCheck('history across reconnect', async (sim) => {
@@ -80,13 +89,13 @@ export default defineCheck('history across reconnect', async (sim) => {
 }, { coverage: false });
 `,
     );
-    git('add', 'checks.mjs');
+    git('add', '.gitignore', 'package.json', 'checks.mjs');
     git('commit', '-m', 'fixed history loader');
 
     // Introduce the regression in working tree
     writeFileSync(
       join(dir, 'checks.mjs'),
-      `import { defineCheck } from ${JSON.stringify(indexPath)};
+      `import { defineCheck } from 'reachgate';
 import { BuggyHistoryLoader } from ${JSON.stringify(loaderPath)};
 
 export default defineCheck('history across reconnect', async (sim) => {

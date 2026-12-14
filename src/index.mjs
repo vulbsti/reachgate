@@ -10,6 +10,7 @@ export {
   diagnoseFailure,
   TimeoutError,
   DeadlockError,
+  UncontrolledWaitError,
   ReplayDivergedError,
 } from './sim.mjs';
 export {

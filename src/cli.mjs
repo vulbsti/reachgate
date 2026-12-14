@@ -40,6 +40,7 @@ Options:
   --no-coverage           skip V8 line/branch coverage collection
   --base <git-ref>        git ref for \`diff\` (default HEAD)
   --format node|vitest    output format for \`export-test\` (default node)
+  --standalone            emit a zero-reachgate scaffold instead of an executable replay test
   --out DIR|FILE          report dir for run/diff (default .reachgate), or output file for export-test
   --config FILE           config file (default reachgate.config.json)
   --filter TEXT           only run checks whose name contains TEXT
@@ -55,7 +56,7 @@ Exit codes:
 
 const NUM = { 'max-preemptions': 'maxPreemptions', 'max-schedules': 'maxSchedules', 'max-faults': 'maxFaultsPerRun', seed: 'seed' };
 const STR = new Set(['base', 'format', 'out', 'config', 'filter']);
-const BOOL = new Set(['json', 'quiet', 'no-coverage', 'capture-globals', 'shrink-tasks', 'ts', 'force', 'help', 'version']);
+const BOOL = new Set(['json', 'quiet', 'no-coverage', 'capture-globals', 'shrink-tasks', 'standalone', 'ts', 'force', 'help', 'version']);
 
 class UsageError extends Error {}
 
@@ -105,6 +106,18 @@ function slug(s) {
   return String(s).replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'check';
 }
 
+/** Redirect process.stdout to stderr while user code runs under --json so app logs never corrupt JSON output. */
+async function withIsolatedStdout(isolate, fn) {
+  if (!isolate) return fn();
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, encoding, cb) => process.stderr.write(chunk, encoding, cb);
+  try {
+    return await fn();
+  } finally {
+    process.stdout.write = origWrite;
+  }
+}
+
 export async function main(argv = process.argv.slice(2), io = { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s), cwd: process.cwd() }) {
   const say = (s = '') => io.out(s + '\n');
   const warn = (s) => io.err(s + '\n');
@@ -137,13 +150,13 @@ export async function main(argv = process.argv.slice(2), io = { out: (s) => proc
 
     if (cmd === 'diff') {
       const baseRef = flags.base ?? 'HEAD';
-      const gitDiff = await diffGit({
+      const gitDiff = await withIsolatedStdout(flags.json, () => diffGit({
         baseRef,
         file: fileSpec,
         cwd: baseCwd,
         loadChecks,
         options: { ...cfgOpts, ...cliOpts, cwd: io.cwd },
-      });
+      }));
       mkdirSync(outDir, { recursive: true });
       const md = gitDiffMarkdown(gitDiff);
       writeFileSync(join(outDir, 'diff.md'), md);
@@ -155,31 +168,35 @@ export async function main(argv = process.argv.slice(2), io = { out: (s) => proc
           say('');
         }
         if (gitDiff.removedChecks.length) say(`Removed checks since ${baseRef}: ${gitDiff.removedChecks.join(', ')}`);
+        for (const w of gitDiff.warnings ?? []) warn(`warning: ${w}`);
         if (!flags.quiet) say(`diff: ${rel(join(outDir, 'diff.md'))}`);
       }
       return exitCodeOf(gitDiff.verdict);
     }
 
     // cmd === 'run'
-    let checks = await loadChecks(fileSpec, baseCwd);
-    if (flags.filter) checks = checks.filter((c) => c.name.toLowerCase().includes(flags.filter.toLowerCase()));
-    if (!checks.length) throw new UsageError(`no checks matched${flags.filter ? ` --filter "${flags.filter}"` : ''}`);
+    const results = await withIsolatedStdout(flags.json, async () => {
+      let checks = await loadChecks(fileSpec, baseCwd);
+      if (flags.filter) checks = checks.filter((c) => c.name.toLowerCase().includes(flags.filter.toLowerCase()));
+      if (!checks.length) throw new UsageError(`no checks matched${flags.filter ? ` --filter "${flags.filter}"` : ''}`);
 
-    const results = [];
-    mkdirSync(join(outDir, 'replays'), { recursive: true });
+      const out = [];
+      mkdirSync(join(outDir, 'replays'), { recursive: true });
 
-    for (const c of checks) {
-      // Precedence: defaults < config < check options < CLI flags
-      const merged = { ...cfgOpts, ...c.options, ...cliOpts, cwd: io.cwd, ignoreCoverage: [resolve(baseCwd, fileSpec.split('#')[0])] };
-      const r = await verify(c.name, c.fn, merged);
-      if (r.failure) {
-        const rf = join(outDir, 'replays', `${slug(c.name)}.json`);
-        writeFileSync(rf, JSON.stringify(replayArtifact(c.name, fileSpec, r), null, 2) + '\n');
-        r.replayFile = rel(rf);
-        r.text = formatResult(c.name, r);
+      for (const c of checks) {
+        // Precedence: defaults < config < check options < CLI flags
+        const merged = { ...cfgOpts, ...c.options, ...cliOpts, cwd: io.cwd, ignoreCoverage: [resolve(baseCwd, fileSpec.split('#')[0])] };
+        const r = await verify(c.name, c.fn, merged);
+        if (r.failure) {
+          const rf = join(outDir, 'replays', `${slug(c.name)}.json`);
+          writeFileSync(rf, JSON.stringify(replayArtifact(c.name, fileSpec, r), null, 2) + '\n');
+          r.replayFile = rel(rf);
+          r.text = formatResult(c.name, r);
+        }
+        out.push(r);
       }
-      results.push(r);
-    }
+      return out;
+    });
 
     const anyFail = results.some((r) => r.verdict === 'fail');
     const anyIncomplete = results.some((r) => r.verdict === 'incomplete');
@@ -245,24 +262,25 @@ async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliO
   }
   if (!fileSpec) throw new UsageError('replay needs a check file: reachgate replay <file> <token>');
 
-  const checks = await loadChecks(fileSpec, existsSync(resolve(cwd, fileSpec.split('#')[0])) ? cwd : configDir);
-  const target = checkName ? (checks.find((c) => c.name === checkName) ?? checks[0]) : checks[0];
-  if (!target) throw new UsageError(`could not find check "${checkName}" in ${fileSpec}`);
-
-  const r = await verify(target.name, target.fn, { ...cfgOpts, ...target.options, ...cliOpts, replay: schedule, coverage: false });
+  const r = await withIsolatedStdout(flags.json, async () => {
+    const checks = await loadChecks(fileSpec, existsSync(resolve(cwd, fileSpec.split('#')[0])) ? cwd : configDir);
+    const target = checkName ? (checks.find((c) => c.name === checkName) ?? checks[0]) : checks[0];
+    if (!target) throw new UsageError(`could not find check "${checkName}" in ${fileSpec}`);
+    return verify(target.name, target.fn, { ...cfgOpts, ...target.options, ...cliOpts, replay: schedule, coverage: false });
+  });
   if (flags.json) {
     say(JSON.stringify(sanitizeResult(r), null, 2));
-  } else if (r.diverged) {
+  } else if (r.diverged || r.verdict === 'incomplete') {
     say(r.text);
   } else if (r.failure) {
-    say(`REPRODUCED: ${target.name}`);
+    say(`REPRODUCED: ${r.name}`);
     say('');
     say(r.text);
   } else {
-    say(`NOT REPRODUCED (fixed?): ${target.name} — the recorded schedule replayed cleanly without failing.`);
+    say(`NOT REPRODUCED (fixed?): ${r.name} — the recorded schedule replayed cleanly without failing.`);
   }
-  // Replay exit codes: 0 = reproduced, 1 = no longer fails (fixed), 3 = diverged
-  if (r.diverged) return EXIT.INCOMPLETE;
+  // Replay exit codes: 0 = reproduced, 1 = no longer fails (fixed), 3 = diverged/incomplete
+  if (r.diverged || r.verdict === 'incomplete') return EXIT.INCOMPLETE;
   return r.failure ? EXIT.PASS : EXIT.FAIL;
 }
 
@@ -273,7 +291,8 @@ function runExportTest(pos, flags, cwd, say) {
   if (!existsSync(abs)) throw new UsageError(`replay file not found: ${abs}`);
   const data = JSON.parse(readFileSync(abs, 'utf8'));
   const format = flags.format ?? 'node';
-  const code = exportTest(data.check ?? 'regression', data, { format });
+  const mode = flags.standalone ? 'standalone' : 'auto';
+  const code = exportTest(data.check ?? 'regression', data, { format, mode });
   if (flags.out) {
     const dest = resolve(cwd, flags.out);
     mkdirSync(dirname(dest), { recursive: true });
