@@ -1,172 +1,271 @@
-// Core behaviour: the claims the README makes about the explorer, witnesses, the baseline gate and
-// exit codes. Example-specific tests live in test/example-*.test.mjs.
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { run, replayTrace, recordBaseline, checkBaseline, adapterDriver, canonical, inProcessDriver, shrink } from '../src/index.mjs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  verify,
+  assertVerified,
+  encodeSchedule,
+  exportTest,
+  renderTraceHtml,
+  DeadlockError,
+  loadChecks,
+} from '../src/index.mjs';
+import { createVerifyTest } from '../src/vitest.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = join(ROOT, 'bin', 'reachgate.mjs');
+test('exact exploration checks all 4 of 4 independent sim.choice combinations (zero unsafe pruning)', async () => {
+  const seen = new Set();
+  const res = await verify('two independent choices', async (sim) => {
+    const retry = sim.choice('retry', [false, true]);
+    const cancel = sim.choice('cancel', [false, true]);
+    seen.add(`${retry},${cancel}`);
+    if (retry && cancel) throw new Error('Both inputs reached');
+    sim.outcome(`${retry},${cancel}`);
+  }, { coverage: false });
 
-// A number line 0..30. "+1" and "+2" move right, "-1" moves left. Reaching 13 is the bug.
-// Shortest path to 13 is 7 steps (six +2, one +1); random walks find much longer ones.
-const line = (extra = {}) => ({
-  name: 'line',
-  initial: () => ({ x: 0 }),
-  affordances: (s) => [...(s.x < 30 ? ['+1'] : []), ...(s.x < 29 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])],
-  step: (s, a) => ({ x: s.x + Number(a) }),
-  invariants: { 'not-13': (s) => s.x !== 13 || `x is ${s.x}` },
-  observe: (s) => (s.x % 10 === 0 ? [`ten:${s.x}`] : []),
-  ...extra,
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.ok, false);
+  assert.match(res.text, /Both inputs reached/);
+  assert.equal(seen.has('true,true'), true);
 });
 
-test('BFS: shortest witness, exhaustive space, and the witness replays', async () => {
-  const r = await run(line(), { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.length, 7);
-  assert.equal(v.shortest, true);
-  assert.equal(v.replayed, true);
-  assert.equal(r.stats.exhaustive, true);
-  assert.equal(r.stats.states, 31); // 0..30, every state visited once
-  const rep = await replayTrace(line(), v.trace);
-  assert.equal(rep.ok, true);
-  assert.deepEqual(rep.violations.map((x) => [x.id, x.at]), [['not-13', 7]]);
+test('hitting maxSchedules returns INCOMPLETE, never green PASS', async () => {
+  const res = await verify('budget limited', async (sim) => {
+    if (sim.choice('input', [0, 1])) throw new Error('Second branch');
+  }, { maxSchedules: 1, coverage: false });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.verdict, 'incomplete');
+  assert.equal(res.stoppedBy, 'maxSchedules');
+  assert.match(res.text, /^INCOMPLETE/);
 });
 
-test('Go-Explore: same seed, same result; witness shrunk to 1-minimal but not claimed shortest', async () => {
-  const opts = { strategy: 'go-explore', maxSteps: 3000, seed: 3 };
-  const [a, b] = [await run(line(), opts), await run(line(), opts)];
-  assert.equal(canonical(a.violations.map((v) => v.trace)), canonical(b.violations.map((v) => v.trace)));
-  assert.equal(canonical(a.labels), canonical(b.labels));
-  const v = a.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.shortest, false);
-  assert.equal(v.minimal, '1-minimal');
-  assert.ok(v.shrunk.from >= v.length);
-  // 1-minimal: removing any single step breaks the witness
-  for (let i = 0; i < v.trace.length; i++) {
-    const cut = v.trace.filter((_, j) => j !== i);
-    const rep = await replayTrace(line(), cut);
-    assert.ok(!(rep.ok && rep.violations.some((x) => x.id === 'not-13' && x.at === cut.length)), `step ${i} was removable`);
+test('abandoned unsettled async call returns INCOMPLETE mechanically', async () => {
+  const res = await verify('abandoned request', async (sim) => {
+    const stuck = sim.fn(() => new Promise(() => {}), { name: 'stuckCall', twoPhase: false });
+    void stuck('A');
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'incomplete');
+  assert.equal(res.ok, false);
+  assert.ok(res.neverSettledCalls.some((c) => c.includes('stuckCall')));
+  assert.match(res.text, /never finished in any explored run/);
+});
+
+test('semantic replay reproduces exact bug and rejects incompatible changed code', async () => {
+  const buggy = async (sim) => {
+    const db = sim.store({ x: 0 });
+    await sim.concurrent({
+      a: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+      b: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+    });
+    assert.equal(db.peek('x'), 2, 'lost update');
+  };
+
+  const fail = await verify('lost update', buggy, { coverage: false });
+  assert.equal(fail.verdict, 'fail');
+  assert.equal(fail.failure.reproducible, true);
+  // Default shrinker must NOT drop a task on a count===2 assertion
+  assert.deepEqual(fail.failure.schedule.excludedTasks, []);
+
+  const token = encodeSchedule(fail.failure.schedule);
+  const replayed = await verify('lost update', buggy, { replay: token, coverage: false });
+  assert.equal(replayed.verdict, 'fail');
+  assert.equal(replayed.schedulesRun, 1);
+
+  // Refactored code no longer reads 'x' — semantic replay must report diverged!
+  const refactored = async (sim) => {
+    const db = sim.store({ y: 0 });
+    await sim.concurrent({
+      a: async () => { await db.atomic('y', (v) => v + 1); },
+      b: async () => { await db.atomic('y', (v) => v + 1); },
+    });
+  };
+  const diverged = await verify('lost update', refactored, { replay: token, coverage: false });
+  assert.equal(diverged.verdict, 'incomplete');
+  assert.equal(diverged.diverged, true);
+  assert.match(diverged.text, /Replay diverged/);
+});
+
+test('deadlock detection catches stuck promises immediately without hanging', async () => {
+  const res = await verify('circular wait deadlock', async (sim) => {
+    const db = sim.store({ lockA: false, lockB: false });
+    await sim.concurrent({
+      taskA: async () => { await db.set('lockA', true); await new Promise(() => {}); },
+      taskB: async () => { await db.set('lockB', true); await new Promise(() => {}); },
+    });
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'fail');
+  assert.ok(res.failure.error instanceof DeadlockError);
+  assert.match(res.text, /Deadlock/);
+});
+
+test('virtual clock races 30s timeouts in <500ms without mutating globals by default', async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origRandom = Math.random;
+  const t0 = performance.now();
+
+  const res = await verify('lease expires mid-flight', async (sim) => {
+    const db = sim.store({ expired: false });
+    await sim.concurrent({
+      worker: async () => {
+        await sim.clock.sleep(10_000);
+        assert.equal(await db.get('expired'), false, 'Worker wrote after lease expired!');
+      },
+      expiryMonitor: async () => {
+        await sim.clock.sleep(5_000);
+        await db.set('expired', true);
+      },
+    });
+  }, { coverage: false });
+
+  assert.equal(globalThis.setTimeout, origSetTimeout);
+  assert.equal(Math.random, origRandom);
+  assert.equal(res.verdict, 'fail');
+  assert.ok(performance.now() - t0 < 500);
+  assert.match(res.text, /clock advanced \+5000ms/);
+});
+
+test('opt-in captureGlobals makes bare Date.now/Math.random/setTimeout deterministic and restores them', async () => {
+  const origNow = Date.now;
+  const origRandom = Math.random;
+  const origTimeout = globalThis.setTimeout;
+  const seen = [];
+
+  const res = await verify('captured globals', async () => {
+    seen.push({ now: Date.now(), r: Math.random() });
+  }, { captureGlobals: true, coverage: false });
+
+  assert.equal(res.verdict, 'pass');
+  assert.equal(Date.now, origNow);
+  assert.equal(Math.random, origRandom);
+  assert.equal(globalThis.setTimeout, origTimeout);
+  assert.equal(seen[0].now, 1_700_000_000_000);
+});
+
+test('double-replay determinism check catches hidden external state honestly', async () => {
+  let externalCounter = 0;
+  const res = await verify('hidden counter leak', async (sim) => {
+    const db = sim.store({ x: 0 });
+    await sim.concurrent({
+      a: async () => { const v = await db.get('x'); externalCounter++; await db.set('x', v + externalCounter); },
+      b: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+    });
+    assert.ok(db.peek('x') <= 2, 'unexpected value');
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.failure.reproducible, false);
+  assert.match(res.text, /non-deterministic code detected/i);
+});
+
+test('sim.store helpers (has, keys, delete) and sim.fetch with error fault work cleanly', async () => {
+  const res = await verify('store + fetch', async (sim) => {
+    const db = sim.store({ a: 1 });
+    const fetchApi = sim.fetch(async (url) => ({ status: 200, url }), { faults: ['error'] });
+
+    await sim.concurrent({
+      writer: async () => {
+        if (await db.has('a')) {
+          const ks = await db.keys();
+          assert.ok(ks.includes('a'));
+          await db.delete('a');
+        }
+      },
+      caller: async () => {
+        try {
+          const r = await fetchApi('/items', { method: 'POST' });
+          sim.outcome(`http:${r.status}`);
+        } catch {
+          sim.outcome('http:error');
+        }
+      },
+    });
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'pass');
+  assert.deepEqual(Object.keys(res.outcomes).sort(), ['http:200', 'http:error']);
+});
+
+test('assertVerified and createVerifyTest (Vitest adapter) surface clean errors on failure', async () => {
+  await assert.rejects(
+    () => assertVerified('always fails', () => { throw new Error('boom'); }, { coverage: false }),
+    (err) => err.name === 'ReachgateFailureError' && /boom/.test(err.message),
+  );
+
+  const registered = [];
+  const fakeVitest = (name, fn) => registered.push({ name, fn });
+  const vTest = createVerifyTest(fakeVitest);
+  vTest('vitest check', async (sim) => { sim.outcome('ok'); }, { coverage: false });
+  assert.equal(registered.length, 1);
+  await registered[0].fn();
+});
+
+test('exportTest generates executable zero-reachgate regression tests and renderTraceHtml produces self-contained HTML', async () => {
+  const res = await verify('double withdraw race', async (sim) => {
+    const db = sim.store({ balance: 100 });
+    let dispensed = 0;
+    await sim.concurrent({
+      withdraw1: async () => {
+        const b = await db.get('balance');
+        if (b >= 80) { dispensed += 80; await db.set('balance', b - 80); }
+      },
+      withdraw2: async () => {
+        const b = await db.get('balance');
+        if (b >= 80) { dispensed += 80; await db.set('balance', b - 80); }
+      },
+      unrelated: async () => { await db.get('balance'); },
+    });
+    assert.ok(dispensed <= 100, `Overdraft! dispensed $${dispensed}`);
+  }, { coverage: false, shrinkTasks: true });
+
+  assert.equal(res.verdict, 'fail');
+  assert.ok(res.failure.schedule.excludedTasks.includes('unrelated'));
+
+  const nodeCode = exportTest('double withdraw race', res, { format: 'node' });
+  const vitestCode = exportTest('double withdraw race', res, { format: 'vitest' });
+  assert.ok(!nodeCode.includes('reachgate/'));
+  assert.match(vitestCode, /from 'vitest'/);
+
+  // Execute the generated node:test file in a temp directory to prove it is valid runnable JS!
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-export-'));
+  try {
+    const file = join(dir, 'repro.test.mjs');
+    writeFileSync(file, nodeCode);
+    const run = spawnSync(process.execPath, ['--test', file], { encoding: 'utf8' });
+    assert.equal(run.status, 0, `exported test failed:\n${run.stderr}\n${run.stdout}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
+
+  const html = renderTraceHtml([res], { title: 'Test Trace' });
+  assert.match(html, /<!DOCTYPE html>/);
+  assert.match(html, /double withdraw race/);
+  assert.ok(!html.includes('https://'), 'trace.html must be self-contained with zero CDN links');
 });
 
-test('shrink: removes detours from a long witness', async () => {
-  const d = inProcessDriver(line());
-  const long = ['+1', '-1', '+2', '+2', '+1', '-1', '+2', '+2', '+2', '+2', '+1', '-1', '+1']; // reaches 13
-  const r = await shrink(d, long, 'not-13');
-  assert.ok(r.trace.length < long.length);
-  assert.equal(r.trace.reduce((x, a) => x + Number(a), 0), 13);
-});
-
-test('replay refuses an action the code does not offer', async () => {
-  const rep = await replayTrace(line(), ['-1']);
-  assert.equal(rep.ok, false);
-  assert.equal(rep.divergence.reason, 'not-offered');
-  assert.deepEqual(rep.divergence.offered, ['+1', '+2']);
-});
-
-test('a nondeterministic target is caught: its witness is not reported as reproducible', async () => {
-  let calls = 0; // hidden state outside the target's state: exactly what breaks replay
-  const flaky = line({ invariants: { 'not-13': (s) => s.x !== 13 || ++calls > 1 || 'x is 13' } });
-  const r = await run(flaky, { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.replayed, false);
-  assert.match(r.warnings.join('\n'), /not deterministic/);
-});
-
-test('baseline gate: a label the search misses is not "lost" if its baseline witness still reaches it', async () => {
-  const fixed = line({ invariants: {} });
-  const base = await recordBaseline(fixed, { strategy: 'bfs' });
-  assert.ok('ten:30' in base.labels);
-  // Same code, but a search too small to reach x = 30: the old witness proves it is still reachable.
-  const same = await checkBaseline(fixed, base, { maxSteps: 20 });
-  assert.equal(same.diff.verdict, 'pass');
-  assert.ok(same.diff.recovered.some((x) => x.label === 'ten:30'));
-  // Now really cap the line at 25: x = 30 is gone, and the diagnosis says which step stopped working.
-  const capped = line({ invariants: {}, affordances: (s) => [...(s.x < 25 ? ['+1'] : []), ...(s.x < 24 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])] });
-  const { diff } = await checkBaseline(capped, base);
-  assert.equal(diff.verdict, 'fail');
-  const lost = diff.lost.find((x) => x.label === 'ten:30');
-  assert.equal(lost.diagnosis.reason, 'action-not-offered');
-  assert.deepEqual(diff.lost.map((x) => x.label), ['ten:30']);
-  // A newly violated invariant fails the gate; newly reachable labels only do with failOn 'new'.
-  const broken = line();
-  const r2 = await checkBaseline(broken, base);
-  assert.deepEqual(r2.diff.regressed.map((x) => [x.id, x.length]), [['not-13', 7]]);
-  assert.equal(r2.diff.verdict, 'fail');
-});
-
-test('baseline gate: newly reachable labels are reported, and fail only with failOn new', async () => {
-  const base = await recordBaseline(line({ invariants: {} }));
-  const wider = line({ invariants: {}, affordances: (s) => [...(s.x < 40 ? ['+1'] : []), ...(s.x < 39 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])] });
-  const { diff } = await checkBaseline(wider, base);
-  assert.ok(diff.added.some((x) => x.label === 'ten:40' && x.witness.length === 20));
-  assert.equal(diff.verdict, 'pass');
-  assert.equal((await checkBaseline(wider, base, { failOn: ['new'] })).diff.verdict, 'fail');
-});
-
-test('state and time budgets stop the search and say so', async () => {
-  const byStates = await run(line(), { maxStates: 5 });
-  assert.equal(byStates.stats.states, 5);
-  assert.equal(byStates.stats.stoppedBy, 'states');
-  assert.equal(byStates.stats.exhaustive, false);
-  const byTime = await run(line(), { maxSeconds: 0 });
-  assert.equal(byTime.stats.stoppedBy, 'time');
-  assert.match(byTime.warnings.join('\n'), /not reproducible/);
-});
-
-test('crashes in step() are findings with a witness, not tool errors', async () => {
-  const t = line({ invariants: {}, step: (s, a) => { if (s.x === 4 && a === '+2') throw new Error('boom'); return { x: s.x + Number(a) }; } });
-  const r = await run(t, { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'no-crash');
-  assert.deepEqual(v.trace, ['+2', '+2', '+2']);
-  assert.match(v.message, /boom/);
-  assert.equal(v.replayed, true);
-});
-
-test('adapter: a process that writes non-JSON is a measurement error, not a pass', async () => {
-  await assert.rejects(adapterDriver([process.execPath, '-e', 'process.stdin.once("data", () => console.log("hello there"))']), /not JSON/);
-});
-
-const cli = (args, cwd) => spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: 'utf8' });
-
-test('CLI exit codes: 0 pass, 1 violation, 2 usage, 3 could not measure', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'reachgate-'));
-  const src = (inv) => `export default { name: 'c', initial: () => ({ n: 0 }), affordances: (s) => s.n < 3 ? ['inc'] : [], step: (s) => ({ n: s.n + 1 }), invariants: { small: (s) => ${inv} } };\n`;
-  writeFileSync(join(dir, 'ok.mjs'), src('s.n <= 3'));
-  writeFileSync(join(dir, 'bad.mjs'), src('s.n < 3'));
-  writeFileSync(join(dir, 'boom.mjs'), "export default { initial() { throw new Error('no db'); }, affordances: () => [], step: (s) => s };\n");
-  assert.equal(cli(['explore', 'ok.mjs', '--quiet'], dir).status, 0);
-  const bad = cli(['explore', 'bad.mjs', '--quiet'], dir);
-  assert.equal(bad.status, 1);
-  assert.match(bad.stdout, /witness \(3 steps, shortest\): inc → inc → inc/);
-  const report = JSON.parse(readFileSync(join(dir, '.reachgate', 'report.json'), 'utf8'));
-  assert.equal(report.exitCode, 1);
-  assert.equal(cli(['replay', 'bad.mjs', report.violations[0].witnessFile], dir).status, 0);
-  assert.equal(cli(['replay', 'ok.mjs', report.violations[0].witnessFile], dir).status, 1); // replays, but no longer violates
-  assert.equal(cli(['explore', 'ok.mjs', '--quiet'], dir).status, 0);
-  assert.deepEqual(readdirSync(join(dir, '.reachgate', 'witnesses')), ['previous']); // a fixed violation leaves no open witness
-  assert.equal(cli(['replay', 'ok.mjs', join('.reachgate', 'witnesses', 'previous', 'small.json')], dir).status, 1); // ...but the old one confirms the fix
-  assert.equal(cli(['explore', 'missing.mjs'], dir).status, 2);
-  assert.equal(cli(['explore', 'ok.mjs', '--max-steps', 'lots'], dir).status, 2);
-  assert.equal(cli(['check', 'ok.mjs'], dir).status, 2); // no baseline yet
-  assert.equal(cli(['explore', 'boom.mjs'], dir).status, 3);
-  writeFileSync(join(dir, 'flaky.mjs'), "let calls = 0; // hidden state outside the target's state\nexport default { initial: () => ({ n: 0 }), affordances: (s) => (s.n < 3 ? ['inc'] : []), step: (s) => ({ n: s.n + 1 }), invariants: { small: (s) => s.n < 3 || ++calls > 1 } };\n");
-  const flaky = cli(['explore', 'flaky.mjs', '--quiet'], dir);
-  assert.equal(flaky.status, 3); // a violation it can't reproduce is not reported as a FAIL or a PASS
-  assert.match(flaky.stdout, /^COULD NOT MEASURE/);
-  const partial = cli(['explore', 'ok.mjs', '--max-steps', '1', '--require-exhaustive', '--quiet'], dir);
-  assert.equal(partial.status, 3); // partial search: not a pass
-  assert.match(partial.stdout, /^INCOMPLETE/); // and the verdict line an agent quotes doesn't say PASS
-  assert.equal(cli(['explore', 'ok.mjs', '--require-exhaustive', '--quiet'], dir).status, 0);
-  // the gate: baseline on ok, then check bad
-  assert.equal(cli(['baseline', 'ok.mjs', '--quiet'], dir).status, 0);
-  assert.equal(cli(['check', 'ok.mjs', '--quiet'], dir).status, 0);
-  const gate = cli(['check', 'bad.mjs', '--quiet'], dir);
-  assert.equal(gate.status, 1);
-  assert.match(gate.stdout, /Newly violated invariants \(1\)/);
+test('native TypeScript check file loads cleanly on Node 22.6+', async (t) => {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) {
+    t.skip(`Node ${process.version} does not have unflagged native .ts execution`);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-ts-'));
+  try {
+    const file = join(dir, 'sample.checks.ts');
+    writeFileSync(
+      file,
+      `export default async function tsCheck(sim: { choice: <T>(l: string, opts: T[]) => T; outcome: (s: string) => void }) {\n  const x: string = sim.choice('x', ['a', 'b']);\n  sim.outcome(x);\n}\n`,
+    );
+    const checks = await loadChecks(file, dir);
+    assert.equal(checks.length, 1);
+    const res = await verify(checks[0].name, checks[0].fn, { coverage: false });
+    assert.equal(res.verdict, 'pass');
+    assert.deepEqual(Object.keys(res.outcomes).sort(), ['a', 'b']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

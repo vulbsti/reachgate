@@ -1,259 +1,420 @@
-// The explorer. Two strategies over the same driver interface:
-//
-//   bfs         breadth-first over exact states (hash). Every first discovery is by a shortest path, so
-//               each witness is a shortest trace. If the queue empties, the reachable space is exhausted.
-//   go-explore  Go-Explore-style: keep an archive of cells (abstract(state)), return to a rarely visited
-//               cell by restoring its saved state (no replay from the start), then explore from it with a
-//               short seeded random rollout. Witnesses are then shrunk to 1-minimal.
-//
-// Budgets: maxSteps (step() calls), maxStates (distinct exact states), maxSeconds (wall-clock safety cap),
-// maxDepth (trace length). Steps are the primary budget so the same seed explores the same way every run.
-import { rng, weightedIndex } from './rng.mjs';
-import { replay, shrink } from './replay.mjs';
+// Exact, honest schedule-tree explorer for reachgate:
+//   • Iterative preemption-bounded search (0 switches, then 1, then 2, ...) — zero unsafe pruning
+//   • Semantic replay steps (rejects incompatible execution histories with ReplayDivergedError)
+//   • Honest 3-state verdicts: 'pass' | 'fail' | 'incomplete' (budget hit or abandoned async call)
+//   • Sequence-to-observation recording for regression diffing without bug-specific invariants
+//   • Sound fault + preemption shrinker (opt-in task dropping) + mandatory double-replay check
+import { runOnce, ReplayDivergedError } from './sim.mjs';
+import { startCoverage } from './coverage.mjs';
 
-export const DEFAULTS = {
-  strategy: 'bfs',
-  maxSteps: 200000,
-  maxStates: 100000,
-  maxSeconds: 120,
-  maxDepth: Infinity,
+export const EXPLORE_DEFAULTS = {
+  maxPreemptions: 2,
+  maxSchedules: 2000,
+  maxFaultsPerRun: 2,
   seed: 1,
-  rollout: 12,
-  actionLabels: true,
-  expandViolations: false,
+  captureGlobals: false,
+  coverage: true,
   shrink: true,
-  verify: true,
+  shrinkTasks: false,
+  verifyDeterminism: true,
+  checkMissingOutcomes: true,
 };
 
-/** Reconstruct the actions from the root to a search node. */
-export function traceOf(node) {
-  const out = [];
-  for (let n = node; n && n.parent; n = n.parent) out.push(n.action);
-  return out.reverse();
+function branchCost(ctx, idx) {
+  if (ctx.kind === 'fault') {
+    return { dPreemptions: 0, dFaults: idx > 0 ? 1 : 0 };
+  }
+  if (ctx.kind === 'schedule') {
+    const picked = ctx.candidates[idx];
+    const switched = ctx.lastStillReady && picked.taskId !== ctx.lastTaskId;
+    return { dPreemptions: switched ? 1 : 0, dFaults: 0 };
+  }
+  return { dPreemptions: 0, dFaults: 0 };
 }
 
-class Recorder {
-  constructor(driver, opts, clock) {
-    this.driver = driver;
-    this.opts = opts;
-    this.clock = clock;
-    this.violations = new Map(); // id -> { id, message, count, node, first }
-    this.labels = new Map(); // label -> node (shortest seen)
+function defaultContinuation(ctx) {
+  if (ctx.kind === 'schedule' && ctx.lastStillReady) {
+    const sameIdx = ctx.candidates.findIndex((c) => c.taskId === ctx.lastTaskId);
+    if (sameIdx !== -1) return sameIdx;
   }
-  see(info, node, stats) {
-    for (const v of info.violations) this.violation(v, node, stats);
-    for (const l of info.labels) this.label(l, node);
-    if (this.opts.actionLabels) for (const a of info.actions) this.label('action:' + this.driver.label(a), node);
+  return 0;
+}
+
+function describeDecision(ctx, idx) {
+  if (ctx.kind === 'schedule') {
+    const c = ctx.candidates[idx];
+    return { kind: 'schedule', task: c.task, op: c.op, label: c.label };
   }
-  label(l, node) {
-    const prev = this.labels.get(l);
-    if (!prev || node.depth < prev.depth) this.labels.set(l, node);
+  return { kind: ctx.kind, label: ctx.label, option: ctx.options[idx] };
+}
+
+function formatStepDescriptor(step) {
+  if (step.kind === 'schedule') return `${step.task}() ${step.label}`;
+  return `${step.label}=${step.option}`;
+}
+
+function matchSemanticStep(ctx, step, stepNumber) {
+  if (step.kind !== ctx.kind) {
+    const offered = ctx.kind === 'schedule'
+      ? ctx.candidates.map((c) => `${c.task}() ${c.label}`)
+      : ctx.options.map((o) => `${ctx.label}=${o}`);
+    throw new ReplayDivergedError(
+      `Replay diverged at decision ${stepNumber}: expected ${formatStepDescriptor(step)}, got ${ctx.kind} [${offered.join(', ')}]`,
+      { step: stepNumber, expected: formatStepDescriptor(step), offered },
+    );
   }
-  violation(v, node, stats) {
-    const prev = this.violations.get(v.id);
-    if (!prev) {
-      this.violations.set(v.id, { id: v.id, message: v.message ?? '', count: 1, node, first: { steps: stats.steps, states: stats.states, ms: this.clock() } });
-      stats.firstViolation ??= { id: v.id, steps: stats.steps, states: stats.states, ms: this.clock() };
-    } else {
-      prev.count++;
-      if (node.depth < prev.node.depth) Object.assign(prev, { node, message: v.message ?? prev.message });
+  if (ctx.kind === 'schedule') {
+    const matchIdx = ctx.candidates.findIndex((c) => c.task === step.task && c.op === step.op && c.label === step.label);
+    if (matchIdx === -1) {
+      const offered = ctx.candidates.map((c) => `${c.task}() ${c.label}`);
+      throw new ReplayDivergedError(
+        `Replay diverged at decision ${stepNumber}: "${formatStepDescriptor(step)}" is no longer offered; offered: [${offered.join(', ')}]`,
+        { step: stepNumber, expected: formatStepDescriptor(step), offered },
+      );
     }
+    return matchIdx;
   }
+  if (ctx.label !== step.label) {
+    throw new ReplayDivergedError(
+      `Replay diverged at decision ${stepNumber}: expected ${step.label}, got ${ctx.label}`,
+      { step: stepNumber, expected: formatStepDescriptor(step), offered: ctx.options.map((o) => `${ctx.label}=${o}`) },
+    );
+  }
+  const optIdx = ctx.options.indexOf(step.option);
+  if (optIdx === -1) {
+    throw new ReplayDivergedError(
+      `Replay diverged at decision ${stepNumber}: option "${step.option}" is no longer offered for ${ctx.label}; offered: [${ctx.options.join(', ')}]`,
+      { step: stepNumber, expected: formatStepDescriptor(step), offered: ctx.options },
+    );
+  }
+  return optIdx;
 }
 
 /**
- * Explore a driver's state space.
- * @param {object} driver   from inProcessDriver() or adapterDriver()
- * @param {object} options  see DEFAULTS
+ * Replay a recorded schedule deterministically.
+ * Supports semantic `{ steps, excludedTasks }` (strict: throws ReplayDivergedError on mismatch)
+ * as well as `{ choices, excludedTasks }` (numeric indices).
  */
-export async function explore(driver, options = {}) {
-  const opts = { ...DEFAULTS, ...options };
-  if (!['bfs', 'go-explore'].includes(opts.strategy)) throw new Error(`unknown strategy "${opts.strategy}" (use bfs or go-explore)`);
+export async function replaySchedule(fn, schedule, options = {}) {
+  const semanticSteps = Array.isArray(schedule.steps) ? schedule.steps : null;
+  const numericChoices = Array.isArray(schedule.choices) ? schedule.choices : null;
+  const excludedTasks = new Set(schedule.excludedTasks ?? []);
+  const strict = options.strict !== false && semanticSteps !== null;
+  let idx = 0;
+  const decisions = [];
+  const recordedSteps = [];
+
+  const policy = {
+    excludedTasks,
+    choose(ctx) {
+      let picked;
+      if (semanticSteps && idx < semanticSteps.length) {
+        picked = matchSemanticStep(ctx, semanticSteps[idx], idx + 1);
+      } else if (strict && semanticSteps && idx >= semanticSteps.length) {
+        const offered = ctx.kind === 'schedule'
+          ? ctx.candidates.map((c) => `${c.task}() ${c.label}`)
+          : ctx.options.map((o) => `${ctx.label}=${o}`);
+        throw new ReplayDivergedError(
+          `Replay diverged at decision ${idx + 1}: recorded schedule ended after ${semanticSteps.length} decisions, but code offered [${offered.join(', ')}]`,
+          { step: idx + 1, expected: '(end of schedule)', offered },
+        );
+      } else if (numericChoices && idx < numericChoices.length) {
+        if (numericChoices[idx] >= ctx.count) {
+          throw new ReplayDivergedError(
+            `Replay diverged at decision ${idx + 1}: index ${numericChoices[idx]} out of range (only ${ctx.count} option(s) offered)`,
+            { step: idx + 1, expected: `index ${numericChoices[idx]}`, offered: [] },
+          );
+        }
+        picked = numericChoices[idx];
+      } else {
+        picked = defaultContinuation(ctx);
+      }
+      idx++;
+      decisions.push({ kind: ctx.kind, picked, count: ctx.count, lastStillReady: ctx.lastStillReady, lastTaskId: ctx.lastTaskId, candidates: ctx.candidates });
+      recordedSteps.push(describeDecision(ctx, picked));
+      return picked;
+    },
+  };
+
+  const run = await runOnce(fn, policy, { seed: options.seed ?? 1, captureGlobals: options.captureGlobals ?? false });
+  return {
+    ...run,
+    diverged: run.error instanceof ReplayDivergedError,
+    decisions,
+    schedule: {
+      steps: recordedSteps,
+      choices: decisions.map((d) => d.picked),
+      excludedTasks: [...excludedTasks],
+    },
+  };
+}
+
+/**
+ * Sound async schedule shrinker:
+ *   1. Drop injected faults (fault choice 1 -> 0)
+ *   2. Minimize preemptions (switch choices -> keep-same-task choice)
+ *   3. (Opt-in `shrinkTasks: true` only) Drop unnecessary concurrent tasks
+ */
+async function shrinkFailure(fn, failingSchedule, errorMessage, options) {
+  let best = {
+    steps: failingSchedule.steps ? [...failingSchedule.steps] : null,
+    choices: [...(failingSchedule.choices ?? [])],
+    excludedTasks: [...(failingSchedule.excludedTasks ?? [])],
+  };
+  let bestRun = await replaySchedule(fn, best, options);
+  if (bestRun.ok) return { schedule: best, run: bestRun, shrunk: false };
+
+  const sameBug = (r) => !r.ok && !r.diverged && String(r.error?.message ?? r.error) === errorMessage;
+  const initialLen = bestRun.trace.length;
+
+  // Axis 1: Drop injected faults
+  for (let i = 0; i < bestRun.decisions.length; i++) {
+    const d = bestRun.decisions[i];
+    if (d.kind === 'fault' && d.picked > 0) {
+      const candChoices = [...best.choices];
+      candChoices[i] = 0;
+      const r = await replaySchedule(fn, { choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
+      if (sameBug(r)) {
+        best = r.schedule;
+        bestRun = r;
+      }
+    }
+  }
+
+  // Axis 2: Minimize task switches (preemptions)
+  let improved = true;
+  for (let pass = 0; pass < 4 && improved; pass++) {
+    improved = false;
+    for (let i = 0; i < bestRun.decisions.length; i++) {
+      const d = bestRun.decisions[i];
+      if (d.kind === 'schedule' && d.lastStillReady) {
+        const stayIdx = d.candidates.findIndex((c) => c.taskId === d.lastTaskId);
+        if (stayIdx !== -1 && stayIdx !== d.picked) {
+          const candChoices = [...best.choices];
+          candChoices[i] = stayIdx;
+          const r = await replaySchedule(fn, { choices: candChoices, excludedTasks: best.excludedTasks }, { ...options, strict: false });
+          if (sameBug(r) && (r.preemptions < bestRun.preemptions || r.trace.length < bestRun.trace.length)) {
+            best = r.schedule;
+            bestRun = r;
+            improved = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Axis 3 (opt-in only): Drop unrelated concurrent tasks when post-conditions are monotone
+  const allTasks = [...bestRun.tasks];
+  if (options.shrinkTasks && allTasks.length > 1) {
+    for (const taskName of allTasks) {
+      if (best.excludedTasks.includes(taskName)) continue;
+      if (allTasks.length - best.excludedTasks.length <= 1) break;
+      const candExcluded = [...best.excludedTasks, taskName];
+      const probe = await exploreSchedules(fn, {
+        ...options,
+        maxPreemptions: Math.min(bestRun.preemptions, 2),
+        maxSchedules: 60,
+        coverage: false,
+        shrink: false,
+        verifyDeterminism: false,
+        checkMissingOutcomes: false,
+        excludedTasks: candExcluded,
+      });
+      if (probe.failure && String(probe.failure.error?.message ?? probe.failure.error) === errorMessage) {
+        best = probe.failure.schedule;
+        bestRun = probe.failure.run;
+      }
+    }
+  }
+
+  return { schedule: best, run: bestRun, shrunk: bestRun.trace.length < initialLen || best.excludedTasks.length > 0 };
+}
+
+/**
+ * Explore async schedules & faults systematically using iterative preemption bounding.
+ * Exact within the declared (maxPreemptions, maxFaultsPerRun, maxSchedules) bounds — zero unsafe pruning.
+ */
+export async function exploreSchedules(fn, userOptions = {}) {
+  const opts = { ...EXPLORE_DEFAULTS, ...userOptions };
   const t0 = performance.now();
-  const clock = () => Math.round(performance.now() - t0);
-  const stats = { steps: 0, states: 0, cells: 0, depth: 0, unexpanded: 0, stoppedBy: null, exhaustive: false, ms: 0, firstViolation: null };
-  const rec = new Recorder(driver, opts, clock);
-  const progress = opts.onProgress ?? (() => {});
-  let lastProgress = 0;
-  const outOfBudget = () => {
-    if (stats.steps >= opts.maxSteps) return 'steps';
-    if (stats.states >= opts.maxStates) return 'states';
-    if ((stats.steps & 63) === 0 && performance.now() - t0 > opts.maxSeconds * 1000) return 'time';
-    if (performance.now() - lastProgress > 1000) {
-      lastProgress = performance.now();
-      progress({ ...stats, ms: clock(), violations: rec.violations.size, labels: rec.labels.size });
+  const cov = opts.coverage ? startCoverage() : null;
+
+  const buckets = Array.from({ length: opts.maxPreemptions + 1 }, () => []);
+  buckets[0].push({ prefix: [], preemptions: 0, faults: 0 });
+
+  let schedulesRun = 0;
+  let exhaustive = true;
+  const boundCutoffs = { preemptions: 0, faults: 0 };
+  let stoppedBy = 'exhausted';
+  let failure = null;
+
+  const outcomeWitnesses = new Map();
+  const sequenceObservations = new Map();
+  const expectedOutcomes = new Set(opts.expectOutcomes ?? []);
+  const excludedTasks = new Set(opts.excludedTasks ?? []);
+  const everSettledCalls = new Set();
+  const everUnsettledCalls = new Set();
+
+  const popNext = () => {
+    for (let p = 0; p < buckets.length; p++) {
+      if (buckets[p].length > 0) return buckets[p].shift();
     }
     return null;
   };
 
-  const s0 = await driver.initial();
-  const root = { parent: null, action: null, depth: 0 };
-  const info0 = await driver.visit(s0);
-  stats.states = 1;
-  rec.see(info0, root, stats);
-
-  if (opts.strategy === 'bfs') await bfs(driver, opts, stats, rec, outOfBudget, { s0, root, info0 });
-  else await goExplore(driver, opts, stats, rec, outOfBudget, { s0, root, info0 });
-  stats.ms = clock();
-
-  // Turn search nodes into traces, shrink (Go-Explore) and replay every witness to prove it reproduces.
-  const warnings = [];
-  if (stats.stoppedBy === 'time') warnings.push(`stopped on the time cap (${opts.maxSeconds}s), not the step budget: this run is not reproducible. Raise --max-seconds or lower --max-steps.`);
-  if (stats.unexpanded && rec.violations.size && [...driver.invariantIds, ...driver.transitionIds].some((id) => !rec.violations.has(id))) {
-    warnings.push(`${stats.unexpanded} state(s) that violate an invariant were not explored further, so the invariants reported as holding were only checked on the other states. Fix the violations, or rerun with --expand-violations to check past them.`);
-  }
-  const violations = [];
-  for (const v of rec.violations.values()) {
-    let trace = traceOf(v.node), shrunk = null;
-    if (opts.strategy === 'go-explore' && opts.shrink) {
-      const r = await shrink(driver, trace, v.id);
-      shrunk = { from: trace.length, to: r.trace.length, replays: r.replays };
-      trace = r.trace;
+  let item;
+  while ((item = popNext()) !== null) {
+    if (schedulesRun >= opts.maxSchedules) {
+      exhaustive = false;
+      stoppedBy = 'maxSchedules';
+      break;
     }
-    const out = { id: v.id, message: v.message, count: v.count, length: trace.length, shortest: opts.strategy === 'bfs', minimal: opts.strategy === 'bfs' ? 'shortest' : opts.shrink ? '1-minimal' : 'none', first: v.first, shrunk, trace };
-    if (opts.verify) {
-      const [a, b] = [await replay(driver, trace, { actionLabels: false }), await replay(driver, trace, { actionLabels: false })];
-      const hit = (r) => r.violations.find((x) => x.id === v.id && x.at === trace.length);
-      out.replayed = !!hit(a) && !!hit(b) && a.finalHash === b.finalHash;
-      if (!out.replayed) {
-        // A witness that doesn't reproduce proves nothing about length either.
-        Object.assign(out, { message: v.message, shortest: false, minimal: 'none' });
-        warnings.push(`witness for "${v.id}" did not replay to the same violation: the target is not deterministic (hidden state, time, randomness or I/O in step/affordances?)`);
+
+    const { prefix } = item;
+    const chosenPath = [];
+    const semanticSteps = [];
+    let stepIdx = 0;
+    let runFaults = 0;
+
+    const policy = {
+      excludedTasks,
+      choose(ctx) {
+        let picked;
+        if (stepIdx < prefix.length) {
+          picked = prefix[stepIdx];
+          if (picked >= ctx.count) picked = defaultContinuation(ctx);
+        } else {
+          picked = defaultContinuation(ctx);
+          for (let alt = 0; alt < ctx.count; alt++) {
+            if (alt === picked) continue;
+            const cost = branchCost(ctx, alt);
+            const nextP = ctx.preemptions + cost.dPreemptions;
+            const nextF = runFaults + cost.dFaults;
+            if (nextP > opts.maxPreemptions) {
+              exhaustive = false;
+              boundCutoffs.preemptions++;
+              continue;
+            }
+            if (nextF > opts.maxFaultsPerRun) {
+              exhaustive = false;
+              boundCutoffs.faults++;
+              continue;
+            }
+            buckets[nextP].push({ prefix: [...chosenPath, alt], preemptions: nextP, faults: nextF });
+          }
+        }
+
+        const takenCost = branchCost(ctx, picked);
+        runFaults += takenCost.dFaults;
+        chosenPath.push(picked);
+        semanticSteps.push(describeDecision(ctx, picked));
+        stepIdx++;
+        return picked;
+      },
+    };
+
+    schedulesRun++;
+    const run = await runOnce(fn, policy, { seed: opts.seed, captureGlobals: opts.captureGlobals });
+    const runSchedule = { steps: semanticSteps, choices: [...chosenPath], excludedTasks: [...excludedTasks] };
+
+    for (const c of run.settledCalls) everSettledCalls.add(c);
+    for (const c of run.unsettledCalls) everUnsettledCalls.add(c);
+    for (const eo of run.expectedOutcomes) expectedOutcomes.add(eo);
+
+    for (const o of run.outcomes) {
+      const prev = outcomeWitnesses.get(o);
+      if (!prev || run.trace.length < prev.traceLength) {
+        outcomeWitnesses.set(o, { schedule: runSchedule, traceLength: run.trace.length });
       }
-      if (hit(a)) out.message = hit(a).message;
     }
-    violations.push(out);
+
+    for (const [seqKey, obsVal] of run.observations.entries()) {
+      let rec = sequenceObservations.get(seqKey);
+      if (!rec) {
+        rec = { values: new Set(), schedule: runSchedule };
+        sequenceObservations.set(seqKey, rec);
+      }
+      rec.values.add(obsVal);
+    }
+
+    if (!run.ok) {
+      failure = {
+        error: run.error,
+        run,
+        schedule: runSchedule,
+        reproducible: true,
+        shrunk: false,
+      };
+      stoppedBy = 'failure';
+      exhaustive = false;
+      break;
+    }
   }
-  violations.sort((x, y) => x.id.localeCompare(y.id));
-  const labels = {};
-  for (const [l, node] of [...rec.labels].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) labels[l] = traceOf(node);
-  const invariants = [...new Set([...driver.invariantIds, ...driver.transitionIds, 'no-crash', ...(driver.deadlock ? ['deadlock'] : []), ...violations.map((v) => v.id)])].sort().map((id) => {
-    const v = violations.find((x) => x.id === id);
-    return { id, description: driver.describe?.[id] ?? builtinDescription(id), status: v ? 'violated' : 'holds' };
-  });
+
+  const coverage = cov ? cov.stop(opts.cwd ?? process.cwd(), opts.ignoreCoverage ?? []) : null;
+
+  if (failure) {
+    const errMsg = String(failure.error?.message ?? failure.error);
+    if (opts.shrink) {
+      const s = await shrinkFailure(fn, failure.schedule, errMsg, opts);
+      failure.schedule = s.schedule;
+      failure.run = s.run;
+      failure.shrunk = s.shrunk;
+    }
+    if (opts.verifyDeterminism) {
+      const r1 = await replaySchedule(fn, failure.schedule, opts);
+      const r2 = await replaySchedule(fn, failure.schedule, opts);
+      const traceEq = JSON.stringify(r1.trace.map((e) => `${e.task}:${e.text}`)) === JSON.stringify(r2.trace.map((e) => `${e.task}:${e.text}`));
+      const sameErr = !r1.ok && !r2.ok && !r1.diverged && !r2.diverged && String(r1.error?.message ?? r1.error) === String(r2.error?.message ?? r2.error);
+      failure.reproducible = traceEq && sameErr;
+      if (!failure.reproducible) {
+        failure.nonDeterministicDetail = { trace1: r1.trace, trace2: r2.trace, ok1: r1.ok, ok2: r2.ok };
+      }
+    }
+  }
+
+  const neverSettledCalls = [...everUnsettledCalls].filter((c) => !everSettledCalls.has(c));
+  const incompleteReasons = [];
+  if (!failure) {
+    if (stoppedBy === 'maxSchedules') {
+      incompleteReasons.push(`hit schedule budget (${opts.maxSchedules} schedules) before finishing all combinations within ${opts.maxPreemptions} task switch(es)`);
+    }
+    if (neverSettledCalls.length > 0) {
+      incompleteReasons.push(`started async call(s) [${neverSettledCalls.join(', ')}] never finished in any explored run`);
+    }
+  }
+
+  const missingOutcomes = [];
+  if (!failure && incompleteReasons.length === 0 && opts.checkMissingOutcomes && expectedOutcomes.size > 0) {
+    for (const o of expectedOutcomes) {
+      if (!outcomeWitnesses.has(o)) missingOutcomes.push(o);
+    }
+  }
+
+  let verdict = 'pass';
+  if (failure || missingOutcomes.length > 0) verdict = 'fail';
+  else if (incompleteReasons.length > 0) verdict = 'incomplete';
+
   return {
-    target: driver.name,
-    options: { strategy: opts.strategy, seed: opts.seed, maxSteps: opts.maxSteps, maxStates: opts.maxStates, maxSeconds: opts.maxSeconds, maxDepth: Number.isFinite(opts.maxDepth) ? opts.maxDepth : null, rollout: opts.strategy === 'go-explore' ? opts.rollout : undefined },
-    stats,
-    invariants,
-    violations,
-    labels,
-    warnings,
+    ok: verdict === 'pass',
+    verdict,
+    schedulesRun,
+    maxPreemptions: opts.maxPreemptions,
+    maxFaultsPerRun: opts.maxFaultsPerRun,
+    exhaustive,
+    boundCutoffs,
+    stoppedBy,
+    incompleteReasons,
+    neverSettledCalls,
+    ms: Math.round(performance.now() - t0),
+    failure,
+    outcomes: Object.fromEntries([...outcomeWitnesses.entries()].map(([k, v]) => [k, v.schedule])),
+    sequenceObservations: Object.fromEntries(
+      [...sequenceObservations.entries()].map(([k, v]) => [k, { values: [...v.values].sort(), schedule: v.schedule }]),
+    ),
+    expectedOutcomes: [...expectedOutcomes],
+    missingOutcomes,
+    coverage,
   };
-}
-
-function builtinDescription(id) {
-  return { 'no-crash': 'step(), affordances() and observe() never throw', deadlock: 'every non-terminal state offers at least one action' }[id] ?? '';
-}
-
-async function bfs(driver, opts, stats, rec, outOfBudget, { s0, root, info0 }) {
-  const seen = new Set([info0.hash]);
-  // The queue holds states only for the frontier; search nodes keep a parent pointer and the action,
-  // so memory is one small node per visited state plus the frontier's states.
-  const queue = [{ node: root, state: s0, actions: info0.actions, bad: info0.violations.length > 0 }];
-  let head = 0;
-  while (head < queue.length) {
-    const item = queue[head];
-    queue[head++] = undefined;
-    if (item.bad && !opts.expandViolations) {
-      stats.unexpanded++;
-      continue;
-    }
-    if (item.node.depth >= opts.maxDepth) continue;
-    for (const a of item.actions) {
-      const stop = outOfBudget();
-      if (stop) {
-        stats.stoppedBy = stop;
-        return;
-      }
-      stats.steps++;
-      const child = { parent: item.node, action: a, depth: item.node.depth + 1 };
-      const r = await driver.step(item.state, a);
-      if (r.crash) {
-        rec.violation({ id: 'no-crash', message: r.crash }, child, stats);
-        continue;
-      }
-      for (const v of r.violations) rec.violation(v, child, stats);
-      const info = await driver.visit(r.state);
-      if (seen.has(info.hash)) continue;
-      seen.add(info.hash);
-      stats.states++;
-      if (child.depth > stats.depth) stats.depth = child.depth;
-      rec.see(info, child, stats);
-      queue.push({ node: child, state: r.state, actions: info.actions, bad: info.violations.length > 0 || r.violations.length > 0 });
-    }
-  }
-  stats.stoppedBy = 'exhausted';
-  stats.exhaustive = !Number.isFinite(opts.maxDepth);
-}
-
-async function goExplore(driver, opts, stats, rec, outOfBudget, { s0, root, info0 }) {
-  const rand = rng(opts.seed);
-  const seen = new Set([info0.hash]);
-  const archive = new Map(); // cell -> { node, state, actions, visits }
-  const cells = []; // insertion order, for deterministic sampling
-  const tried = new Map(); // action label -> times chosen anywhere in the search
-  const addCell = (key, node, state, actions) => {
-    const c = archive.get(key);
-    if (!c) {
-      const cell = { node, state: driver.clone(state), actions, visits: 0 };
-      archive.set(key, cell);
-      cells.push(cell);
-    } else if (node.depth < c.node.depth) Object.assign(c, { node, state: driver.clone(state), actions });
-  };
-  if (!info0.violations.length) addCell(info0.cell ?? info0.hash, root, s0, info0.actions);
-  stats.cells = archive.size;
-  // Count-based selection (Go-Explore): weight 1/sqrt(1+visits), sampled by rejection so a pick is O(1).
-  const pickCell = () => {
-    for (let i = 0; i < 64; i++) {
-      const c = cells[Math.floor(rand() * cells.length)];
-      if (rand() < 1 / Math.sqrt(1 + c.visits)) return c;
-    }
-    return cells[Math.floor(rand() * cells.length)];
-  };
-  while (cells.length) {
-    const cell = pickCell();
-    cell.visits++;
-    let state = driver.clone(cell.state), node = cell.node, actions = cell.actions;
-    const n = 1 + Math.floor(rand() * opts.rollout);
-    for (let i = 0; i < n; i++) {
-      if (!actions.length || node.depth >= opts.maxDepth) break;
-      const stop = outOfBudget();
-      if (stop) {
-        stats.stoppedBy = stop;
-        stats.cells = archive.size;
-        return;
-      }
-      // Prefer actions tried least anywhere in the search, so one common move doesn't drown rare ones.
-      const w = actions.map((a) => 1 / (1 + (tried.get(driver.label(a)) || 0)));
-      const a = actions[weightedIndex(rand, w)];
-      const la = driver.label(a);
-      tried.set(la, (tried.get(la) || 0) + 1);
-      stats.steps++;
-      const child = { parent: node, action: a, depth: node.depth + 1 };
-      const r = await driver.step(state, a);
-      if (r.crash) {
-        rec.violation({ id: 'no-crash', message: r.crash }, child, stats);
-        break;
-      }
-      for (const v of r.violations) rec.violation(v, child, stats);
-      const info = await driver.visit(r.state);
-      if (!seen.has(info.hash)) {
-        seen.add(info.hash);
-        stats.states++;
-      }
-      if (child.depth > stats.depth) stats.depth = child.depth;
-      rec.see(info, child, stats);
-      if ((info.violations.length || r.violations.length) && !opts.expandViolations) {
-        stats.unexpanded++;
-        break;
-      }
-      addCell(info.cell ?? info.hash, child, r.state, info.actions);
-      state = r.state;
-      node = child;
-      actions = info.actions;
-    }
-    stats.cells = archive.size;
-  }
-  stats.stoppedBy = 'exhausted';
 }

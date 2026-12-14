@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { main as cliMain } from '../src/cli.mjs';
+
+const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname);
+
+async function runCli(argv, cwd = REPO_ROOT) {
+  let out = '', err = '';
+  const code = await cliMain(argv, {
+    cwd,
+    out: (s) => { out += s; },
+    err: (s) => { err += s; },
+  });
+  return { code, out, err };
+}
+
+test('CLI exit codes: 0 pass, 1 fail, 2 usage, 3 incomplete', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-cli-'));
+  try {
+    const outFlag = ['--out', join(dir, 'out')];
+
+    // 0: pass
+    const pass = await runCli(['run', 'examples/agent-orchestrator/checks.mjs#fixed', '--no-coverage', ...outFlag]);
+    assert.equal(pass.code, 0);
+    assert.match(pass.out, /^PASS/);
+    assert.ok(existsSync(join(dir, 'out', 'report.json')));
+    assert.ok(existsSync(join(dir, 'out', 'report.md')));
+
+    // 1: fail + replay file + trace.html written
+    const fail = await runCli(['run', 'examples/checkout-race/checks.mjs', '--no-coverage', ...outFlag]);
+    assert.equal(fail.code, 1);
+    assert.match(fail.out, /^FAIL/);
+    assert.ok(existsSync(join(dir, 'out', 'trace.html')));
+    const report = JSON.parse(readFileSync(join(dir, 'out', 'report.json'), 'utf8'));
+    assert.equal(report.exitCode, 1);
+    assert.ok(report.results[0].replayFile);
+
+    // replay on buggy exits 0 (reproduced)
+    const replayFile = resolve(REPO_ROOT, report.results[0].replayFile);
+    const rep = await runCli(['replay', 'examples/checkout-race/checks.mjs', replayFile]);
+    assert.equal(rep.code, 0);
+    assert.match(rep.out, /REPRODUCED/);
+
+    // replay on refactored fixed code exits 3 (diverged)
+    const repDiv = await runCli(['replay', 'examples/checkout-race/checks.mjs#fixed', replayFile]);
+    assert.equal(repDiv.code, 3);
+    assert.match(repDiv.out, /Replay diverged/);
+
+    // export-test writes a standalone regression test
+    const exportedPath = join(dir, 'exported.test.mjs');
+    const exp = await runCli(['export-test', replayFile, '--format', 'vitest', '--out', exportedPath]);
+    assert.equal(exp.code, 0);
+    const exportedCode = readFileSync(exportedPath, 'utf8');
+    assert.match(exportedCode, /from 'vitest'/);
+    assert.match(exportedCode, /createStepGate/);
+
+    // 2: usage error
+    const usage = await runCli(['--unknown-flag']);
+    assert.equal(usage.code, 2);
+
+    // 3: incomplete (hit --max-schedules 1)
+    const inc = await runCli(['run', 'examples/agent-orchestrator/checks.mjs#fixed', '--max-schedules', '1', '--no-coverage', ...outFlag]);
+    assert.equal(inc.code, 3);
+    assert.match(inc.out, /^INCOMPLETE/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI init scaffolds starter checks and config (JS and --ts)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-init-'));
+  try {
+    const r = await runCli(['init'], dir);
+    assert.equal(r.code, 0);
+    assert.ok(existsSync(join(dir, 'reachgate.checks.mjs')));
+    assert.ok(existsSync(join(dir, 'reachgate.config.json')));
+
+    // Patch package import to local src/index.mjs and run the starter check — it should catch the seeded race!
+    const starter = readFileSync(join(dir, 'reachgate.checks.mjs'), 'utf8')
+      .replace("'reachgate'", JSON.stringify(join(REPO_ROOT, 'src', 'index.mjs')));
+    writeFileSync(join(dir, 'reachgate.checks.mjs'), starter);
+
+    const run = await runCli(['run', '--no-coverage'], dir);
+    assert.equal(run.code, 1);
+    assert.match(run.out, /Overdraft/);
+
+    // --ts scaffolds .ts starter
+    const rTs = await runCli(['init', '--ts', '--force'], dir);
+    assert.equal(rTs.code, 0);
+    assert.ok(existsSync(join(dir, 'reachgate.checks.ts')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

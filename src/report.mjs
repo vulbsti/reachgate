@@ -1,125 +1,244 @@
-// Reports: a JSON report for machines, a Markdown report for people, and one witness file per
-// violation. Witness files put one step per line so a diff of two witnesses reads step by step.
+// Plain-English compiler-style formatters, Markdown reports, replay tokens, and exit codes.
+import { diagnoseFailure } from './sim.mjs';
 
-export const EXIT = { PASS: 0, FAIL: 1, USAGE: 2, ERROR: 3 };
+export const EXIT = { PASS: 0, FAIL: 1, USAGE: 2, INCOMPLETE: 3 };
 
-export function exitCodeOf(result) {
-  if (result.violations.some((v) => v.replayed === false)) return EXIT.ERROR;
-  return result.violations.length ? EXIT.FAIL : EXIT.PASS;
+export function exitCodeOf(verdict) {
+  if (verdict === 'pass') return EXIT.PASS;
+  if (verdict === 'fail') return EXIT.FAIL;
+  return EXIT.INCOMPLETE;
 }
 
-export function witnessJson(w) {
-  const { trace, ...head } = w;
-  const steps = trace.map((s) => '  ' + JSON.stringify(s)).join(',\n');
-  return `${JSON.stringify(head).slice(0, -1)},"trace":[${trace.length ? '\n' + steps + '\n' : ''}]}\n`;
+export function encodeSchedule(schedule) {
+  const payload = schedule.steps
+    ? { steps: schedule.steps, excludedTasks: schedule.excludedTasks ?? [] }
+    : { choices: schedule.choices ?? [], excludedTasks: schedule.excludedTasks ?? [] };
+  return Buffer.from(JSON.stringify(payload)).toString('base64url');
 }
 
-/** The witness file content for a violation: actions plus their printed labels. */
-export function witnessOf(result, v, driver) {
-  return {
-    reachgate: 1,
-    target: result.target,
-    kind: 'violation',
-    id: v.id,
-    message: v.message,
-    length: v.length,
-    shortest: v.shortest,
-    minimal: v.minimal,
-    trace: v.trace.map((a) => ({ label: driver.label(a), action: a })),
-  };
+export function decodeSchedule(str) {
+  return JSON.parse(Buffer.from(str, 'base64url').toString('utf8'));
 }
 
-/** Accept a witness file's trace in either form: [{label, action}] or plain [action]. */
-export function actionsOf(witness) {
-  const t = Array.isArray(witness) ? witness : witness.trace;
-  if (!Array.isArray(t)) throw new Error('witness has no "trace" array');
-  return t.map((s) => (s && typeof s === 'object' && 'action' in s && Object.keys(s).every((k) => k === 'action' || k === 'label') ? s.action : s));
-}
-
-const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-const esc = (s) => String(s).replace(/\|/g, '\\|').replace(/\n/g, ' ');
-
-/** How to name this target on a reachgate command line. */
-export function replayTarget(driver) {
-  if (!driver?.source) return '<target>';
-  return driver.kind === 'adapter' && !/\.py$/.test(driver.source) ? `--cmd ${JSON.stringify(driver.source)}` : driver.source.split(' ').pop();
-}
-
-export function summaryLine(result) {
-  const s = result.stats;
-  const bad = result.violations.length;
-  const space = s.exhaustive ? 'state space exhausted' : `stopped by ${s.stoppedBy} budget`;
-  const verdict = result.violations.some((v) => v.replayed === false) ? 'COULD NOT MEASURE (exit 3: a witness did not replay deterministically)' : bad ? 'FAIL' : result.incomplete ? 'INCOMPLETE (exit 3: --require-exhaustive, the search stopped on a budget)' : 'PASS';
-  return `${verdict}: ${plural(bad, 'invariant')} violated · ${plural(s.states, 'state')}, ${plural(s.steps, 'step')}, ${Object.keys(result.labels).length} labels · ${space} · ${s.ms} ms`;
-}
-
-export function exploreMarkdown(result, { witnessFiles = {}, driver }) {
-  const s = result.stats, L = [];
-  L.push(`# reachgate report: ${result.target}`, '');
-  L.push(`**${summaryLine(result)}**`, '');
-  L.push(`- Strategy: \`${result.options.strategy}\`, seed ${result.options.seed}, budgets: ${result.options.maxSteps} steps, ${result.options.maxStates} states, ${result.options.maxSeconds}s${result.options.maxDepth ? `, depth ${result.options.maxDepth}` : ''}.`);
-  L.push(`- Explored ${s.states} distinct states${s.cells ? ` in ${s.cells} cells` : ''}, deepest trace ${s.depth} steps.${s.exhaustive ? ' Every reachable state was visited.' : ` The search stopped on the ${s.stoppedBy} budget, so states beyond it were not checked.`}`);
-  if (s.firstViolation) L.push(`- First violation (\`${s.firstViolation.id}\`) after ${s.firstViolation.ms} ms, ${s.firstViolation.steps} steps, ${s.firstViolation.states} states.`);
-  for (const w of result.warnings) L.push(`- **Warning:** ${w}`);
-  L.push('', '## Invariants', '', '| Invariant | Holds? | Witness |', '| --- | --- | --- |');
-  for (const inv of result.invariants) {
-    const v = result.violations.find((x) => x.id === inv.id);
-    const name = inv.description ? `\`${inv.id}\`: ${esc(inv.description)}` : `\`${inv.id}\``;
-    L.push(`| ${name} | ${v ? `**no** (${v.count}×)` : s.unexpanded && result.violations.length ? 'yes, outside the violating states*' : 'yes'} | ${v ? `${plural(v.length, 'step')}${v.shortest ? ' (shortest)' : ` (${v.minimal})`}${witnessFiles[v.id] ? ` · \`${witnessFiles[v.id]}\`` : ''}` : ''} |`);
+/** Collapse consecutive line numbers [114, 115, 116, 168] -> "114-116, 168". */
+export function formatLineRanges(lines, maxRanges = 8) {
+  if (!lines.length) return '';
+  const out = [];
+  let start = lines[0], prev = lines[0];
+  for (let i = 1; i <= lines.length; i++) {
+    const cur = lines[i];
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      out.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = prev = cur;
+    }
   }
-  if (s.unexpanded && result.violations.length) L.push('', `\\* ${s.unexpanded} state(s) that violate an invariant were not explored further (the default). Rerun with \`--expand-violations\` to check the other invariants past them.`);
-  for (const v of result.violations) {
-    L.push('', `## Violation: \`${v.id}\``, '');
-    if (v.message) L.push(`> ${esc(v.message)}`, '');
-    L.push(`Witness: ${plural(v.length, 'step')} from \`initial()\`, ${v.shortest ? 'shortest possible (BFS)' : v.minimal === '1-minimal' ? `1-minimal (shrunk from ${v.shrunk?.from} steps; no single step can be removed)` : 'not minimised'}. ${v.replayed === false ? '**Did not replay deterministically.**' : 'Replayed twice to the same violation.'}`, '');
-    if (v.trace.length) {
-      L.push('```');
-      v.trace.forEach((a, i) => L.push(`${String(i + 1).padStart(3)}. ${driver.label(a)}`));
-      L.push('```');
-    } else L.push('The initial state already violates it.');
-    if (witnessFiles[v.id]) L.push('', `Replay: \`reachgate replay ${replayTarget(driver)} ${witnessFiles[v.id]}\``);
-  }
-  const labels = Object.entries(result.labels);
-  L.push('', `## Reachable labels (${labels.length})`, '');
-  if (!labels.length) L.push('None. Add `observe(state)` to name the behaviour you want the baseline to track.');
-  else {
-    L.push('| Label | Shortest trace found |', '| --- | --- |');
-    for (const [l, t] of labels.slice(0, 200)) L.push(`| \`${esc(l)}\` | ${plural(t.length, 'step')} |`);
-    if (labels.length > 200) L.push(`| … and ${labels.length - 200} more (see report.json) | |`);
-  }
-  return L.join('\n') + '\n';
+  if (out.length > maxRanges) return `${out.slice(0, maxRanges).join(', ')}, +${out.length - maxRanges} more`;
+  return out.join(', ');
 }
 
-export function diffMarkdown(diff, { target, driver }) {
-  const L = [], lab = (a) => driver.label(a);
-  L.push(`# reachgate check: ${target}`, '');
-  L.push(diff.verdict === 'pass' && diff.incomplete ? `**INCOMPLETE: nothing got worse in the states searched, but --require-exhaustive is set and the search stopped on the ${diff.stats.after.stoppedBy} budget, so this is not a pass (exit 3).**` : diff.verdict === 'pass' ? '**PASS: nothing reachable was lost and no invariant got worse than the baseline.**' : `**FAIL: ${diff.reasons.join('; ')}.**`, '');
-  L.push(`Before: ${diff.stats.before.states} states${diff.stats.before.exhaustive ? ' (exhaustive)' : ''}. After: ${diff.stats.after.states} states${diff.stats.after.exhaustive ? ' (exhaustive)' : ''}. Failing on: ${diff.failOn.join(', ')}.`, '');
-  const section = (title, items, fn) => {
-    if (!items.length) return;
-    L.push(`## ${title} (${items.length})`, '');
-    for (const x of items) fn(x);
+/** Plain-English, zero-FV-jargon terminal formatter for PASS, FAIL, and INCOMPLETE verdicts. */
+export function formatResult(name, result) {
+  const L = [];
+
+  if (result.verdict === 'incomplete') {
+    L.push(`INCOMPLETE  ${name} (${result.ms}ms)`);
     L.push('');
-  };
-  section('Newly violated invariants', diff.regressed, (r) => {
-    L.push(`- \`${r.id}\` (was: ${r.before}): ${esc(r.message || 'violated')}. Witness, ${plural(r.length, 'step')}${r.shortest ? ' (shortest)' : ''}: ${r.witness.map(lab).join(' → ') || '(the initial state)'}${r.witnessFile ? ` (\`${r.witnessFile}\`)` : ''}`);
-  });
-  section('No longer reachable', diff.lost, (x) => {
-    L.push(`- \`${x.label}\`: ${x.diagnosis.text}.`);
-    L.push(`  Baseline witness: ${x.baselineWitness.map(lab).join(' → ') || '(the initial state)'}${x.witnessFile ? ` (\`${x.witnessFile}\`)` : ''}`);
-  });
-  section('Newly reachable', diff.added, (x) => L.push(`- \`${x.label}\` via ${x.witness.map(lab).join(' → ') || '(the initial state)'}`));
-  section('Fixed (violated in the baseline, holds now)', diff.fixed, (x) => L.push(`- \`${x.id}\``));
-  section('Still violated (already in the baseline, not failing the gate)', diff.stillViolated, (x) => L.push(`- \`${x.id}\`: ${esc(x.message || '')} (${plural(x.length, 'step')})`));
-  section('Invariants removed since the baseline', diff.removedInvariants.map((id) => ({ id })), (x) => L.push(`- \`${x.id}\``));
-  section('Not found by this search but still reachable via the baseline witness', diff.recovered, (x) => L.push(`- \`${x.label}\` (${plural(x.length, 'step')})`));
-  L.push('## What to do', '');
-  if (diff.verdict === 'pass' && diff.incomplete) L.push('Bound the scenario (smaller value domains) or raise the budget until the report says "exhaustive", or drop --require-exhaustive if a partial search is acceptable here.');
-  else if (diff.verdict === 'pass') L.push(diff.added.length ? 'Nothing is failing. If the newly reachable labels above are intended, run `reachgate baseline` to record them.' : 'Nothing.');
-  else {
-    L.push(`1. Replay a witness to see the regression step by step: \`reachgate replay ${replayTarget(driver)} <witness file>\` (files listed above).`);
-    L.push('2. If the change in behaviour is a bug, fix the code and run `reachgate check` again.');
-    L.push('3. If it is intended (a feature removed on purpose), say why in the PR and run `reachgate baseline` to accept it.');
+    for (const reason of result.incompleteReasons ?? []) {
+      L.push(`  Could not finish checking: ${reason}.`);
+    }
+    if (!result.diverged) {
+      L.push(`  Checked ${result.schedulesRun} combination(s) so far with 0 bugs found, but more remain unchecked.`);
+    }
+    return L.join('\n');
   }
-  return L.join('\n') + '\n';
+
+  if (result.failure) {
+    const f = result.failure;
+    const errMsg = String(f.error?.message ?? f.error);
+    L.push(`FAIL  ${name} (${result.ms}ms)`);
+    L.push('');
+
+    if (!f.reproducible) {
+      L.push('  Could not reproduce reliably (non-deterministic code detected):');
+      L.push('    Replaying the exact same schedule produced two different traces.');
+      L.push('    Check for module-level shared caches, real network calls, or unmocked I/O.');
+      L.push('');
+      return L.join('\n');
+    }
+
+    L.push('  Rule broken:');
+    for (const line of errMsg.trim().split('\n')) {
+      if (line.trim()) L.push(`    ${line}`);
+    }
+    L.push('');
+
+    const trace = f.run.trace;
+    if (trace.length > 0) {
+      const taskWidth = Math.min(24, Math.max(...trace.map((e) => e.task.length + 2)));
+      L.push('  Exact sequence that broke it (replayed cleanly twice on fresh runs):');
+      trace.forEach((e, i) => {
+        const who = e.task === 'clock' ? '[clock]' : `${e.task}()`;
+        L.push(`    ${String(i + 1).padStart(2)}. ${who.padEnd(taskWidth)}  ${e.text}`);
+      });
+      L.push('');
+    }
+
+    const hint = diagnoseFailure(f.run);
+    if (hint) {
+      L.push(`  Why it happened: ${hint}`);
+      L.push('');
+    }
+
+    const token = result.replayToken ?? encodeSchedule(f.schedule);
+    L.push(`  Replay only this failure:  REACHGATE_REPLAY=${token}`);
+    if (result.replayFile) L.push(`  Saved replay file:         ${result.replayFile}`);
+    return L.join('\n');
+  }
+
+  if (result.missingOutcomes.length > 0) {
+    L.push(`FAIL  ${name} (${result.ms}ms)`);
+    L.push('');
+    L.push(`  Expected outcome(s) never happened: ${result.missingOutcomes.join(', ')}`);
+    const seen = Object.keys(result.outcomes);
+    L.push(`  Outcomes that actually occurred:    ${seen.length ? seen.join(', ') : '(none)'}`);
+    L.push(`  Tested ${result.schedulesRun} timing & failure combinations, but none reached [${result.missingOutcomes.join(', ')}].`);
+    L.push('  Either the code silently broke that path, or the test setup cannot trigger it.');
+    return L.join('\n');
+  }
+
+  const timeStr = result.ms >= 1000 ? `${(result.ms / 1000).toFixed(2)}s` : `${result.ms}ms`;
+  const scopeNote = result.exhaustive
+    ? 'all combinations in this test checked'
+    : `all combinations up to ${result.maxPreemptions} task switch(es) & ${result.maxFaultsPerRun} fault(s) checked`;
+  L.push(`PASS  ${name} (${timeStr})`);
+  L.push(`  ✓ ${result.schedulesRun} timing & failure combinations tested (0 bugs · ${scopeNote})`);
+
+  const reached = Object.keys(result.outcomes);
+  if (reached.length > 0) {
+    const label = result.expectedOutcomes.length ? `All ${reached.length} expected outcomes reached` : `${reached.length} outcomes reached`;
+    L.push(`  ✓ ${label}: ${reached.join(', ')}`);
+  }
+
+  if (result.coverage && result.coverage.length > 0) {
+    for (const c of result.coverage) {
+      const parts = [];
+      if (c.uncalledFunctions?.length) {
+        const names = c.uncalledFunctions.slice(0, 4).map((f) => `${f.name}()`);
+        if (c.uncalledFunctions.length > 4) names.push(`+${c.uncalledFunctions.length - 4} more`);
+        parts.push(`never called: ${names.join(', ')}`);
+      }
+      if (c.uncoveredLines.length) {
+        parts.push(`untested lines: ${formatLineRanges(c.uncoveredLines)}`);
+      }
+      const detail = parts.length ? ` (${parts.join(' · ')})` : ' (every branch executed)';
+      L.push(`  ✓ ${c.percent}% of ${c.file} executed${detail}`);
+    }
+  }
+
+  return L.join('\n');
+}
+
+export function formatDiff(name, diff) {
+  const L = [];
+  if (diff.ok) {
+    L.push(`PASS  PR behavioral diff: ${name}`);
+    const totalPreserved = new Set([...Object.keys(diff.head.outcomes), ...diff.recoveredOutcomes]).size;
+    L.push(`  ✓ All ${totalPreserved} reachable outcomes preserved`);
+    if (diff.recoveredOutcomes.length) {
+      L.push(`  ✓ ${diff.recoveredOutcomes.length} outcome(s) verified by replaying base's saved schedule (${diff.recoveredOutcomes.join(', ')})`);
+    }
+    if (diff.addedOutcomes.length) L.push(`  + New outcomes reachable: ${diff.addedOutcomes.join(', ')}`);
+    return L.join('\n');
+  }
+
+  if (diff.verdict === 'incomplete') {
+    L.push(`INCOMPLETE  PR behavioral diff: ${name}`);
+    for (const reason of diff.head.incompleteReasons ?? []) {
+      L.push(`  Could not finish checking: ${reason}.`);
+    }
+    return L.join('\n');
+  }
+
+  L.push(`FAIL  PR behavioral diff: ${name}`);
+  if (diff.head.failure) {
+    L.push('');
+    L.push(formatResult(name, diff.head).split('\n').map((x) => '  ' + x).join('\n'));
+  }
+  if (diff.behaviorChanges.length) {
+    L.push('');
+    L.push(`  Behavioral differences on identical event sequences (${diff.behaviorChanges.length}):`);
+    for (const ch of diff.behaviorChanges) {
+      L.push(`    • After [${ch.sequence}]:  before = ${ch.before}  →  after = ${ch.after}`);
+    }
+  }
+  if (diff.lostOutcomes.length) {
+    L.push('');
+    for (const lost of diff.lostOutcomes) {
+      L.push(`  Outcome "${lost.outcome}" is no longer reachable in this PR (used to happen on base).`);
+      if (lost.replayError) L.push(`  Replaying base's path now fails: ${lost.replayError}`);
+      else L.push(`  Replaying base's path now ends in: ${lost.replayOutcomes.join(', ') || '(no outcome)'}`);
+      if (lost.replayTrace.length) {
+        const last = lost.replayTrace[lost.replayTrace.length - 1];
+        L.push(`  Last step on base's path: ${last.task}() ${last.text}`);
+      }
+    }
+  }
+  return L.join('\n');
+}
+
+export function suiteMarkdown(source, results, { traceHtmlPath = null } = {}) {
+  const passed = results.filter((r) => r.verdict === 'pass').length;
+  const failed = results.filter((r) => r.verdict === 'fail').length;
+  const incomplete = results.filter((r) => r.verdict === 'incomplete').length;
+  const overall = failed ? 'FAIL' : incomplete ? 'INCOMPLETE' : 'PASS';
+  const L = [
+    `# reachgate report: ${source}`,
+    '',
+    `**${overall}: ${passed} passed · ${failed} failed · ${incomplete} incomplete**`,
+    '',
+  ];
+  if (traceHtmlPath && failed) {
+    L.push(`Interactive trace viewer: \`${traceHtmlPath}\``, '');
+  }
+  for (const r of results) {
+    L.push(`## ${r.verdict.toUpperCase()}: ${r.name}`, '', '```text', formatResult(r.name, r), '```', '');
+  }
+  return L.join('\n');
+}
+
+export function gitDiffMarkdown(gitDiff) {
+  const L = [
+    `# reachgate diff (${gitDiff.baseRef}..HEAD): ${gitDiff.file}`,
+    '',
+    `**${gitDiff.verdict.toUpperCase()}**`,
+    '',
+  ];
+  if (gitDiff.removedChecks.length) {
+    L.push(`- **Removed checks since ${gitDiff.baseRef}:** ${gitDiff.removedChecks.join(', ')}`, '');
+  }
+  for (const d of gitDiff.diffs) {
+    L.push(`## ${d.verdict.toUpperCase()}: ${d.name}${d.isNew ? ' (new)' : ''}`, '', '```text', formatDiff(d.name, d), '```', '');
+  }
+  return L.join('\n');
+}
+
+/** Build a clean JSON-serializable replay file for `.reachgate/replays/<name>.json`. */
+export function replayArtifact(name, source, result) {
+  const f = result.failure;
+  return {
+    reachgate: 2,
+    check: name,
+    source,
+    error: String(f.error?.message ?? f.error),
+    hint: diagnoseFailure(f.run),
+    reproducible: f.reproducible,
+    replayToken: encodeSchedule(f.schedule),
+    schedule: {
+      steps: f.schedule.steps,
+      excludedTasks: f.schedule.excludedTasks ?? [],
+    },
+    trace: f.run.trace.map((e) => ({ task: e.task, op: e.op, text: e.text, key: e.key ?? null })),
+  };
 }

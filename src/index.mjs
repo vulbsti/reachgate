@@ -1,41 +1,28 @@
-// reachgate: explore your real code's reachable states, check invariants, return shortest replayable
-// witnesses, and gate changes against a recorded behavioural baseline.
-//
-//   import { defineTarget, run } from 'reachgate';
-//   const result = await run(target, { strategy: 'bfs', maxSteps: 50000 });
-export { defineTarget, inProcessDriver, TargetError, judge } from './target.mjs';
-export { adapterDriver, splitCommand, PROTOCOL_VERSION } from './adapter.mjs';
-export { explore, traceOf, DEFAULTS } from './explore.mjs';
-export { replay, shrink } from './replay.mjs';
-export { signature, compare, exploreOptionsOf, BASELINE_FORMAT } from './baseline.mjs';
-export { EXIT, exitCodeOf, summaryLine, exploreMarkdown, diffMarkdown } from './report.mjs';
-export { loadDriver } from './load.mjs';
+// Public library entry point for reachgate.
+export { verify, assertVerified, defineCheck, defineSuite } from './verify.mjs';
+export { compareBehavioralDiff, diffGit, SNAPSHOT_FORMAT } from './diff.mjs';
+export { exploreSchedules, replaySchedule, EXPLORE_DEFAULTS } from './explore.mjs';
+export { exportTest } from './export-test.mjs';
+export { renderTraceHtml } from './trace-html.mjs';
+export {
+  SimEngine,
+  runOnce,
+  diagnoseFailure,
+  TimeoutError,
+  DeadlockError,
+  ReplayDivergedError,
+} from './sim.mjs';
+export {
+  EXIT,
+  exitCodeOf,
+  encodeSchedule,
+  decodeSchedule,
+  formatResult,
+  formatDiff,
+  suiteMarkdown,
+  gitDiffMarkdown,
+  replayArtifact,
+} from './report.mjs';
+export { loadChecks, readConfig, LoadError } from './load.mjs';
+export { rng } from './rng.mjs';
 export { canonical, digest } from './canonical.mjs';
-import { inProcessDriver } from './target.mjs';
-import { explore } from './explore.mjs';
-import { replay } from './replay.mjs';
-import { signature, compare, exploreOptionsOf } from './baseline.mjs';
-
-const asDriver = (t) => (typeof t?.visit === 'function' ? t : inProcessDriver(t));
-
-/** Explore an in-process target (or a driver) and return the result. */
-export async function run(target, options = {}) {
-  return explore(asDriver(target), options);
-}
-
-/** Replay a list of actions on a target. */
-export async function replayTrace(target, trace) {
-  return replay(asDriver(target), trace);
-}
-
-/** Record a baseline signature for a target. */
-export async function recordBaseline(target, options = {}) {
-  return signature(await explore(asDriver(target), options));
-}
-
-/** Explore a target with the baseline's options and diff the result against the baseline. */
-export async function checkBaseline(target, baseline, { failOn, ...options } = {}) {
-  const d = asDriver(target);
-  const result = await explore(d, { ...exploreOptionsOf(baseline), ...options });
-  return { result, diff: await compare(d, baseline, result, failOn ? { failOn } : undefined) };
-}

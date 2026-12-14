@@ -1,10 +1,10 @@
 {
   "name": "reachgate",
-  "version": "0.1.0",
-  "description": "Behavioural baseline gate for coding agents: explore reachable states of your real code, check invariants, get shortest replayable witnesses, and diff reachable behaviour against a baseline.",
+  "version": "0.2.0",
+  "description": "Compiler-style async race, fault, and behavioral diff verifier for JS/TS. Drops into Vitest or node:test with zero runtime dependencies.",
   "author": { "name": "vulbsti" },
   "homepage": "https://github.com/vulbsti/reachgate",
   "repository": "https://github.com/vulbsti/reachgate",
   "license": "Apache-2.0",
-  "keywords": ["verification", "invariants", "state-space", "regression", "baseline"]
+  "keywords": ["async", "concurrency", "race-condition", "verification", "behavioral-diff", "vitest"]
 }

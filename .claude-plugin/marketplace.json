@@ -4,13 +4,13 @@
     "name": "vulbsti"
   },
   "metadata": {
-    "description": "reachgate: a behavioural baseline gate for coding agents (explore reachable states, check invariants, replayable witnesses, baseline diffs)."
+    "description": "reachgate: compiler-style async race, fault, and behavioral diff verifier for JS/TS and coding agents."
   },
   "plugins": [
     {
       "name": "reachgate",
       "source": "./",
-      "description": "Behavioural baseline gate: explore reachable states, check invariants, shortest replayable witnesses, baseline diffs."
+      "description": "Compiler-style async race, fault, and behavioral diff verifier for JS/TS (Vitest, node:test, git diff, standalone test export)."
     }
   ]
 }

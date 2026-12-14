@@ -1,55 +1,85 @@
-// Resolving "what to explore" into a driver: a JS module path (optionally path#exportName), a .py
-// file (run through the stdio adapter), or an explicit adapter command.
+// Loading check suites from JS/MJS/CJS/TS files and reading reachgate.config.json.
 import { pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
 import { resolve, extname, dirname } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { inProcessDriver, TargetError } from './target.mjs';
-import { adapterDriver } from './adapter.mjs';
+import { defineSuite } from './verify.mjs';
 
 export const CONFIG_FILE = 'reachgate.config.json';
+
+export class LoadError extends Error {
+  constructor(message, { usage = false, cause } = {}) {
+    super(message, { cause });
+    this.name = 'LoadError';
+    this.usage = usage;
+  }
+}
 
 export function readConfig(cwd = process.cwd(), file = null) {
   const p = resolve(cwd, file ?? CONFIG_FILE);
   if (!existsSync(p)) {
-    if (file) throw new TargetError(`config file not found: ${p}`, { fatal: true, usage: true });
+    if (file) throw new LoadError(`config file not found: ${p}`, { usage: true });
     return { config: {}, dir: cwd };
   }
   try {
     return { config: JSON.parse(readFileSync(p, 'utf8')), dir: dirname(p), file: p };
   } catch (e) {
-    throw new TargetError(`could not parse ${p}: ${e.message}`, { fatal: true });
+    throw new LoadError(`could not parse ${p}: ${e.message}`, { cause: e });
   }
 }
 
-const JS = new Set(['.mjs', '.js', '.cjs']);
+const SUPPORTED = new Set(['.mjs', '.js', '.cjs', '.ts', '.mts']);
 
-/** @param {{target?: string, cmd?: string|string[], cwd?: string}} spec */
-export async function loadDriver({ target, cmd, cwd = process.cwd(), timeoutMs } = {}) {
-  if (cmd) return adapterDriver(cmd, { cwd, timeoutMs });
-  if (!target) throw new TargetError('no target: pass a target file, --cmd "<adapter command>", or set "target" in reachgate.config.json', { fatal: true, usage: true });
-  const [file, exportName] = target.split('#');
-  const path = resolve(cwd, file);
-  if (!existsSync(path)) throw new TargetError(`target not found: ${path}`, { fatal: true, usage: true });
-  const ext = extname(path);
-  if (ext === '.py') return adapterDriver([process.platform === 'win32' ? 'python' : 'python3', path], { cwd, timeoutMs });
-  if (!JS.has(ext)) throw new TargetError(`don't know how to load ${ext || 'a file without an extension'}: use a .mjs/.js target or --cmd "<adapter command>"`, { fatal: true, usage: true });
+/**
+ * Load checks from a module path (`file.mjs` or `file.ts#exportName`).
+ * Accepts default export as: a single async function, an array of checks, or `{ name: fn }` map.
+ */
+export async function loadChecks(spec, cwd = process.cwd()) {
+  if (!spec) {
+    throw new LoadError('no check file specified: pass a file path or set "checks" in reachgate.config.json', { usage: true });
+  }
+  const [filePart, exportName] = spec.split('#');
+  const absPath = resolve(cwd, filePart);
+  if (!existsSync(absPath)) {
+    throw new LoadError(`check file not found: ${absPath}`, { usage: true });
+  }
+  const ext = extname(absPath);
+  if (!SUPPORTED.has(ext)) {
+    throw new LoadError(`unsupported file extension "${ext || '(none)'}" (use .mjs, .js, .cjs, .ts, or .mts)`, { usage: true });
+  }
+
   let mod;
   try {
-    mod = await import(pathToFileURL(path).href);
+    // Cache-busting query string ensures fresh module load across git worktrees or repeated runs
+    const href = `${pathToFileURL(absPath).href}?rg=${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    mod = await import(href);
   } catch (e) {
-    // Node leaves the file out of a SyntaxError caught from import(). Parsing fails before any module
-    // runs, so re-importing in a child process has no side effects, and its uncaught error names the file.
-    let at = '';
-    if (e instanceof SyntaxError) {
-      const r = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(path).href)})`], { encoding: 'utf8', timeout: 10000 });
-      const loc = (r.stderr ?? '').split('\n')[0].trim();
-      if (/^(file:\/\/|\/|[A-Za-z]:\\)\S+:\d+$/.test(loc)) at = ` (at ${loc.replace(/^file:\/\//, '')})`;
+    if ((ext === '.ts' || ext === '.mts') && /ERR_UNKNOWN_FILE_EXTENSION|SyntaxError/.test(String(e?.code || e?.name || e?.message))) {
+      throw new LoadError(
+        `could not load TypeScript file ${absPath} on Node ${process.version}: native .ts loading requires Node 22.6+ (or run with a TS loader like tsx)`,
+        { cause: e },
+      );
     }
-    throw new TargetError(`could not import ${path}: ${e.message}${at}`, { cause: e, fatal: true });
+    throw new LoadError(`could not import ${absPath}: ${e?.message ?? e}`, { cause: e });
   }
-  let t = exportName ? mod[exportName] : (mod.default ?? mod.target);
-  if (!t) throw new TargetError(`${path} has no ${exportName ? `export "${exportName}"` : 'default export (or export named "target")'}`, { fatal: true, usage: true });
-  if (typeof t === 'function' && typeof t.initial !== 'function') t = await t();
-  return inProcessDriver(t, { source: target });
+
+  let target = exportName ? mod[exportName] : (mod.default ?? mod.checks ?? mod.suite);
+  if (!target) {
+    // Fallback: collect all exported async/sync functions if no default export was used
+    const fns = Object.entries(mod).filter(([, v]) => typeof v === 'function');
+    if (!exportName && fns.length > 0) {
+      return fns.map(([name, fn]) => ({ name, fn, options: {} }));
+    }
+    throw new LoadError(
+      `${absPath} has no ${exportName ? `export "${exportName}"` : 'default export (or exported checks)'}`,
+      { usage: true },
+    );
+  }
+
+  if (typeof target === 'function') {
+    return [{ name: exportName || target.name || filePart, fn: target, options: {} }];
+  }
+  if (typeof target === 'object' && typeof target.fn === 'function') {
+    return [{ name: target.name || exportName || filePart, fn: target.fn, options: target.options ?? {} }];
+  }
+  return defineSuite(target);
 }

@@ -27,10 +27,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: pip install ruff
       - run: npm ci
       - run: npm run lint
 
@@ -46,15 +42,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
       - run: npm ci
       - run: npm test
 
   test-macos:
-    # macOS is manual-only: Actions -> CI -> Run workflow -> tick macos. Never runs while the repo is
-    # private (macOS minutes bill at 10x), and never on push/PR.
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.macos && !github.event.repository.private }}
     runs-on: macos-latest
     steps:
@@ -63,27 +54,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
       - run: npm ci
       - run: npm test
-
-  python39:
-    # The Python adapter helper and the checkout example claim Python 3.9+.
-    runs-on: ubuntu-24.04   # ubuntu-latest (26.04) has no prebuilt Python 3.9
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.9"
-      - run: python --version
-      - run: npm ci
-      - run: node --test test/example-checkout-py.test.mjs
 
   gate:
     runs-on: ubuntu-latest
@@ -92,11 +64,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Fixed variant passes (exit 0)
-        run: node bin/reachgate.mjs explore examples/dungeon/target.mjs#fixed --quiet
-      - name: Seeded bug is found (exit 1)
+          cache: npm
+      - name: Fixed examples pass (exit 0)
+        run: |
+          node bin/reachgate.mjs run examples/checkout-race/checks.mjs#fixed --quiet
+          node bin/reachgate.mjs run examples/agent-orchestrator/checks.mjs#fixed --quiet
+          node bin/reachgate.mjs run examples/history-loader/checks.mjs#fixed --quiet
+          node bin/reachgate.mjs run examples/lease-expiry/checks.mjs#fixed --quiet
+      - name: Seeded bugs fail (exit 1)
+        run: |
+          for target in \
+            examples/checkout-race/checks.mjs \
+            examples/checkout-race/checks.mjs#sneaky \
+            examples/agent-orchestrator/checks.mjs \
+            examples/agent-orchestrator/checks.mjs#booleanBug \
+            examples/lease-expiry/checks.mjs
+          do
+            code=0
+            node bin/reachgate.mjs run "$target" --quiet || code=$?
+            echo "$target -> exit $code"
+            test "$code" -eq 1
+          done
+      - name: Budget limit reports INCOMPLETE (exit 3)
         run: |
           code=0
-          node bin/reachgate.mjs explore examples/dungeon/target.mjs --quiet || code=$?
-          echo "exit code: $code"
-          test "$code" -eq 1
+          node bin/reachgate.mjs run examples/agent-orchestrator/checks.mjs#fixed --max-schedules 1 --quiet || code=$?
+          echo "incomplete -> exit $code"
+          test "$code" -eq 3
