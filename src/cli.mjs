@@ -1,56 +1,62 @@
 // The reachgate command line. See `reachgate help` and docs/cli.md.
-import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, readdirSync, rmSync, renameSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from 'node:fs';
 import { resolve, join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadDriver, readConfig } from './load.mjs';
-import { explore, DEFAULTS } from './explore.mjs';
-import { replay } from './replay.mjs';
-import { signature, compare, exploreOptionsOf } from './baseline.mjs';
-import { EXIT, exitCodeOf, summaryLine, exploreMarkdown, diffMarkdown, witnessJson, witnessOf, actionsOf } from './report.mjs';
-import { canonical } from './canonical.mjs';
+import { loadChecks, readConfig, LoadError } from './load.mjs';
+import { verify } from './verify.mjs';
+import { diffGit } from './diff.mjs';
+import { exportTest } from './export-test.mjs';
+import { renderTraceHtml } from './trace-html.mjs';
+import {
+  EXIT,
+  exitCodeOf,
+  formatResult,
+  formatDiff,
+  suiteMarkdown,
+  gitDiffMarkdown,
+  replayArtifact,
+  decodeSchedule,
+} from './report.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
 
-const HELP = `reachgate ${VERSION}: explore your code's reachable states, check invariants, gate changes on a baseline.
+const HELP = `reachgate ${VERSION}: compiler-style async race & behavioral verifier for JS/TS.
 
 Usage:
-  reachgate explore  [target]            explore, check invariants, write .reachgate/report.{json,md}
-  reachgate baseline [target]            explore and record the behaviour baseline (reachgate.baseline.json)
-  reachgate check    [target]            explore again and diff against the baseline (the gate)
-  reachgate replay   [target] <witness>  replay a witness trace step by step
-  reachgate inspect  [target]            show the initial state, its actions and invariants (wiring check)
-  reachgate init     [--lang js|python]  write a starter target and reachgate.config.json
-
-Target: a .mjs/.js file exporting the target (file.mjs#exportName picks a named export), a .py file
-(run through the stdio adapter), or --cmd "<adapter command>". Defaults come from reachgate.config.json.
+  reachgate run         [file]                  run async verification checks, write .reachgate/ reports & trace.html
+  reachgate diff        --base <ref> [file]     compare behavior between git <ref> and working tree
+  reachgate replay      [file] <token|file>     replay one recorded failure deterministically
+  reachgate export-test <replay.json>           generate a standalone zero-dependency node:test or Vitest regression test
+  reachgate init        [--ts]                  scaffold a starter check file and reachgate.config.json
 
 Options:
-  --strategy bfs|go-explore   bfs (default) gives shortest witnesses; go-explore reaches deeper in budget
-  --max-steps N               step() calls (default ${DEFAULTS.maxSteps})
-  --max-states N              distinct states (default ${DEFAULTS.maxStates})
-  --max-seconds N             wall-clock safety cap (default ${DEFAULTS.maxSeconds})
-  --max-depth N               longest trace explored (default unlimited)
-  --seed N                    PRNG seed for go-explore (default ${DEFAULTS.seed})
-  --rollout N                 go-explore steps per return to a cell, at most (default ${DEFAULTS.rollout})
-  --no-action-labels          leave "action:<label>" out of the reachable-behaviour signature
-  --expand-violations         keep exploring past states that violate an invariant
-  --require-exhaustive        exit 3 if the search stopped on a budget instead of exhausting the space
-  --cmd "<command>"           run the target through the JSON-over-stdio adapter
-  --config FILE               config file (default reachgate.config.json)
-  --baseline FILE             baseline file (default reachgate.baseline.json)
-  --out DIR                   where reports and witnesses go (default .reachgate)
-  --fail-on LIST              check: comma list of lost,violation,new,removed (default lost,violation)
-  --json                      print the JSON report to stdout instead of the summary
-  --quiet                     no progress line on stderr (the summary still prints)
+  --max-preemptions N     max task switches per schedule (default 2)
+  --max-schedules N       max schedules per check before reporting INCOMPLETE (default 2000)
+  --max-faults N          max injected faults per schedule (default 2)
+  --seed N                PRNG seed (default 1)
+  --capture-globals       override Date.now, Math.random, setTimeout globally during runs
+  --shrink-tasks          allow shrinker to drop concurrent tasks (opt-in; off by default)
+  --no-coverage           skip V8 line/branch coverage collection
+  --base <git-ref>        git ref for \`diff\` (default HEAD)
+  --format node|vitest    output format for \`export-test\` (default node)
+  --standalone            emit a zero-reachgate scaffold instead of an executable replay test
+  --out DIR|FILE          report dir for run/diff (default .reachgate), or output file for export-test
+  --config FILE           config file (default reachgate.config.json)
+  --filter TEXT           only run checks whose name contains TEXT
+  --json                  print machine-readable JSON to stdout
+  --quiet                 suppress extra paths, print verdicts only
+  --force                 overwrite existing files in \`init\`
 
-Exit codes: 0 pass · 1 fail (violation found, or check found a regression) · 2 usage/config error ·
-            3 could not measure (target crashed in initial(), adapter died, witness not deterministic,
-              or --require-exhaustive and the search stopped on a budget)`;
+Exit codes:
+  0  PASS        all checks passed within stated bounds
+  1  FAIL        bug found, expected outcome unreachable, or behavioral regression
+  2  USAGE       invalid CLI arguments or missing config
+  3  INCOMPLETE  budget hit, abandoned async call, non-deterministic code, or replay diverged`;
 
-const NUM = { 'max-steps': 'maxSteps', 'max-states': 'maxStates', 'max-seconds': 'maxSeconds', 'max-depth': 'maxDepth', seed: 'seed', rollout: 'rollout' };
-const STR = new Set(['strategy', 'cmd', 'config', 'baseline', 'out', 'fail-on', 'lang']);
-const BOOL = new Set(['json', 'quiet', 'no-action-labels', 'expand-violations', 'require-exhaustive', 'force', 'help', 'version']);
+const NUM = { 'max-preemptions': 'maxPreemptions', 'max-schedules': 'maxSchedules', 'max-faults': 'maxFaultsPerRun', seed: 'seed' };
+const STR = new Set(['base', 'format', 'out', 'config', 'filter']);
+const BOOL = new Set(['json', 'quiet', 'no-coverage', 'capture-globals', 'shrink-tasks', 'standalone', 'ts', 'force', 'help', 'version']);
 
 class UsageError extends Error {}
 
@@ -77,235 +83,303 @@ export function parseArgs(argv) {
   return { pos, flags };
 }
 
-/** Exploration options: defaults < config file < (baseline, for check) < command-line flags. */
-function exploreOptions(config, flags, base = {}) {
-  const o = { ...base };
-  for (const k of ['strategy', 'maxSteps', 'maxStates', 'maxSeconds', 'maxDepth', 'seed', 'rollout', 'actionLabels', 'expandViolations']) if (config[k] !== undefined && base[k] === undefined) o[k] = config[k];
-  for (const [flag, key] of Object.entries(NUM)) if (flags[flag] !== undefined) o[key] = flags[flag];
-  if (flags.strategy) o.strategy = flags.strategy;
-  if (flags['no-action-labels']) o.actionLabels = false;
-  if (flags['expand-violations']) o.expandViolations = true;
-  if (o.strategy && !['bfs', 'go-explore'].includes(o.strategy)) throw new UsageError(`--strategy must be bfs or go-explore, got "${o.strategy}"`);
-  return o;
+function configOptions(config) {
+  const opts = {};
+  for (const k of ['maxPreemptions', 'maxSchedules', 'maxFaultsPerRun', 'seed', 'captureGlobals', 'shrinkTasks', 'coverage']) {
+    if (config[k] !== undefined) opts[k] = config[k];
+  }
+  return opts;
+}
+
+function flagOptions(flags) {
+  const opts = {};
+  for (const [flag, key] of Object.entries(NUM)) {
+    if (flags[flag] !== undefined) opts[key] = flags[flag];
+  }
+  if (flags['no-coverage']) opts.coverage = false;
+  if (flags['capture-globals']) opts.captureGlobals = true;
+  if (flags['shrink-tasks']) opts.shrinkTasks = true;
+  return opts;
+}
+
+function slug(s) {
+  return String(s).replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'check';
+}
+
+/** Redirect process.stdout to stderr while user code runs under --json so app logs never corrupt JSON output. */
+async function withIsolatedStdout(isolate, fn) {
+  if (!isolate) return fn();
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, encoding, cb) => process.stderr.write(chunk, encoding, cb);
+  try {
+    return await fn();
+  } finally {
+    process.stdout.write = origWrite;
+  }
 }
 
 export async function main(argv = process.argv.slice(2), io = { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s), cwd: process.cwd() }) {
   const say = (s = '') => io.out(s + '\n');
   const warn = (s) => io.err(s + '\n');
-  let driver = null;
+
   try {
     const { pos, flags } = parseArgs(argv);
     if (flags.version) return say(VERSION), EXIT.PASS;
     const cmd = pos.shift();
     if (!cmd || flags.help || cmd === 'help') return say(HELP), cmd || flags.help ? EXIT.PASS : EXIT.USAGE;
-    if (cmd === 'init') return init(flags, io.cwd, say);
-    if (!['explore', 'baseline', 'check', 'replay', 'inspect'].includes(cmd)) throw new UsageError(`unknown command "${cmd}" (see reachgate help)`);
+    if (cmd === 'init') return runInit(flags, io.cwd, say);
+    if (cmd === 'export-test') return runExportTest(pos, flags, io.cwd, say);
+    if (!['run', 'diff', 'replay'].includes(cmd)) throw new UsageError(`unknown command "${cmd}" (see reachgate help)`);
 
     const { config, dir } = readConfig(io.cwd, flags.config);
-    let witnessPath = null;
-    if (cmd === 'replay') {
-      witnessPath = pos.pop();
-      if (!witnessPath) throw new UsageError('replay needs a witness file: reachgate replay [target] <witness.json>');
-    }
-    const spec = pos[0] ? { target: pos[0], cwd: io.cwd } : flags.cmd ? { cmd: flags.cmd, cwd: io.cwd } : config.cmd ? { cmd: config.cmd, cwd: dir } : { target: config.target, cwd: dir };
-    if (pos[0] && flags.cmd) throw new UsageError('give either a target file or --cmd, not both');
-    if (flags.cmd) spec.cmd = flags.cmd;
+    const cfgOpts = configOptions(config);
+    const cliOpts = flagOptions(flags);
     const outDir = resolve(io.cwd, flags.out ?? config.out ?? '.reachgate');
-    const baselineFile = resolve(io.cwd, flags.baseline ?? (config.baseline ? resolve(dir, config.baseline) : 'reachgate.baseline.json'));
     const rel = (p) => { const r = relative(io.cwd, p) || '.'; return r.startsWith('..') ? p : r; };
-    const progress = flags.quiet || flags.json || !process.stderr.isTTY ? undefined : (s) => io.err(`\r  ${Math.round(s.ms / 1000)}s: ${s.states} states, ${s.steps} steps, ${s.violations} violations, ${s.labels} labels   `);
-    const endProgress = () => progress && io.err('\r' + ' '.repeat(78) + '\r');
 
-    if (cmd === 'check' && !existsSync(baselineFile)) throw new UsageError(`no baseline at ${rel(baselineFile)}: run "reachgate baseline" first (on the code before your change) and commit it`);
-    driver = await loadDriver(spec);
-
-    if (cmd === 'inspect') return await inspect(driver, say);
-    if (cmd === 'replay') return await replayCmd(driver, resolve(io.cwd, witnessPath), say, flags);
-
-    let base = null, opts;
-    if (cmd === 'check') {
-      base = JSON.parse(readFileSync(baselineFile, 'utf8'));
-      opts = exploreOptions(config, flags, exploreOptionsOf(base));
-    } else opts = exploreOptions(config, flags);
-    const result = await explore(driver, { ...opts, onProgress: progress });
-    endProgress();
-    // A pass on a partial search is only a pass on what was searched. Where the space is meant to be
-    // finite, --require-exhaustive turns "stopped on a budget" into "could not measure" (exit 3).
-    const requireExhaustive = flags['require-exhaustive'] || config.requireExhaustive === true;
-    const incomplete = requireExhaustive && !result.stats.exhaustive;
-    result.incomplete = incomplete;
-    if (incomplete) result.warnings.push(`--require-exhaustive: the search stopped on the ${result.stats.stoppedBy} budget after ${result.stats.states} states, so not every reachable state was checked. Bound the scenario or raise the budget.`);
-    mkdirSync(join(outDir, 'witnesses'), { recursive: true });
-    // Witnesses from the previous run move to witnesses/previous/: they no longer look like open violations,
-    // but `reachgate replay` on them can still confirm a fix (exit 1: replays, violation gone).
-    const W = join(outDir, 'witnesses'), P = join(W, 'previous');
-    const old = readdirSync(W).filter((f) => f.endsWith('.json'));
-    if (old.length) {
-      mkdirSync(P, { recursive: true });
-      for (const f of readdirSync(P)) if (f.endsWith('.json')) rmSync(join(P, f));
-      for (const f of old) renameSync(join(W, f), join(P, f));
+    if (cmd === 'replay') {
+      const targetArg = pos.length >= 2 ? pos[0] : (config.checks ?? null);
+      const tokenOrFile = pos.length >= 2 ? pos[1] : pos[0];
+      if (!tokenOrFile) throw new UsageError('replay needs a replay token or .json file: reachgate replay [file] <token|replay.json>');
+      return await runReplay({ targetArg, tokenOrFile, configDir: dir, cwd: io.cwd, cfgOpts, cliOpts, flags, say });
     }
-    const witnessFiles = {};
-    for (const v of result.violations) {
-      const f = join(outDir, 'witnesses', `${v.id.replace(/[^\w.-]+/g, '_')}.json`);
-      writeFileSync(f, witnessJson(witnessOf(result, v, driver)));
-      witnessFiles[v.id] = rel(f);
-    }
-    const report = { reachgate: 1, tool: VERSION, ...result, violations: result.violations.map((v) => ({ ...v, witnessFile: witnessFiles[v.id] ?? null })), exitCode: incomplete && exitCodeOf(result) === EXIT.PASS ? EXIT.ERROR : exitCodeOf(result) };
-    writeFileSync(join(outDir, 'report.json'), JSON.stringify(report, null, 1) + '\n');
-    writeFileSync(join(outDir, 'report.md'), exploreMarkdown(result, { witnessFiles, driver }));
 
-    if (cmd === 'explore') {
-      if (flags.json) say(JSON.stringify(report, null, 1));
+    const fileSpec = pos[0] ?? config.checks;
+    const baseCwd = pos[0] ? io.cwd : dir;
+    if (!fileSpec) throw new UsageError('no check file specified: pass a file path or set "checks" in reachgate.config.json');
+
+    if (cmd === 'diff') {
+      const baseRef = flags.base ?? 'HEAD';
+      const gitDiff = await withIsolatedStdout(flags.json, () => diffGit({
+        baseRef,
+        file: fileSpec,
+        cwd: baseCwd,
+        loadChecks,
+        options: { ...cfgOpts, ...cliOpts, cwd: io.cwd },
+      }));
+      mkdirSync(outDir, { recursive: true });
+      const md = gitDiffMarkdown(gitDiff);
+      writeFileSync(join(outDir, 'diff.md'), md);
+      writeFileSync(join(outDir, 'diff.json'), JSON.stringify(sanitizeForJson(gitDiff), null, 2) + '\n');
+      if (flags.json) say(JSON.stringify(sanitizeForJson(gitDiff), null, 2));
       else {
-        say(summaryLine(result));
-        for (const v of result.violations) say(`  ✗ ${v.id}: ${v.message || 'violated'}\n    witness (${v.length} steps${v.shortest ? ', shortest' : `, ${v.minimal}`}): ${v.trace.map((a) => driver.label(a)).join(' → ') || '(initial state)'}\n    replay: reachgate replay ${spec.target ?? '--cmd ' + JSON.stringify(spec.cmd)} ${witnessFiles[v.id]}`);
-        for (const w of result.warnings) warn(`warning: ${w}`);
-        say(`report: ${rel(join(outDir, 'report.md'))}`);
+        for (const d of gitDiff.diffs) {
+          say(formatDiff(d.name, d));
+          say('');
+        }
+        if (gitDiff.removedChecks.length) say(`Removed checks since ${baseRef}: ${gitDiff.removedChecks.join(', ')}`);
+        for (const w of gitDiff.warnings ?? []) warn(`warning: ${w}`);
+        if (!flags.quiet) say(`diff: ${rel(join(outDir, 'diff.md'))}`);
       }
-      return report.exitCode;
+      return exitCodeOf(gitDiff.verdict);
     }
-    if (cmd === 'baseline') {
-      writeFileSync(baselineFile, JSON.stringify(signature(result, { version: VERSION }), null, 1) + '\n');
-      if (flags.json) say(JSON.stringify(signature(result, { version: VERSION }), null, 1));
-      else {
-        say(summaryLine(result));
-        say(`baseline: ${rel(baselineFile)} (${Object.keys(result.labels).length} labels, ${result.invariants.length} invariants incl. built-in no-crash${result.violations.length ? `, ${result.violations.length} already violated: they won't fail the gate until fixed and broken again` : ''})`);
-        for (const w of result.warnings) warn(`warning: ${w}`);
+
+    // cmd === 'run'
+    const results = await withIsolatedStdout(flags.json, async () => {
+      let checks = await loadChecks(fileSpec, baseCwd);
+      if (flags.filter) checks = checks.filter((c) => c.name.toLowerCase().includes(flags.filter.toLowerCase()));
+      if (!checks.length) throw new UsageError(`no checks matched${flags.filter ? ` --filter "${flags.filter}"` : ''}`);
+
+      const out = [];
+      mkdirSync(join(outDir, 'replays'), { recursive: true });
+
+      for (const c of checks) {
+        // Precedence: defaults < config < check options < CLI flags
+        const merged = { ...cfgOpts, ...c.options, ...cliOpts, cwd: io.cwd, ignoreCoverage: [resolve(baseCwd, fileSpec.split('#')[0])] };
+        const r = await verify(c.name, c.fn, merged);
+        if (r.failure) {
+          const rf = join(outDir, 'replays', `${slug(c.name)}.json`);
+          writeFileSync(rf, JSON.stringify(replayArtifact(c.name, fileSpec, r), null, 2) + '\n');
+          r.replayFile = rel(rf);
+          r.text = formatResult(c.name, r);
+        }
+        out.push(r);
       }
-      return result.violations.some((v) => v.replayed === false) || incomplete ? EXIT.ERROR : EXIT.PASS;
+      return out;
+    });
+
+    const anyFail = results.some((r) => r.verdict === 'fail');
+    const anyIncomplete = results.some((r) => r.verdict === 'incomplete');
+    const overall = anyFail ? 'fail' : anyIncomplete ? 'incomplete' : 'pass';
+
+    let traceHtmlPath = null;
+    if (results.some((r) => r.failure)) {
+      const htmlFile = join(outDir, 'trace.html');
+      writeFileSync(htmlFile, renderTraceHtml(results, { title: `reachgate: ${fileSpec}` }));
+      traceHtmlPath = rel(htmlFile);
     }
-    // check
-    const failOn = (flags['fail-on'] ?? config.failOn ?? 'lost,violation').toString().split(',').map((s) => s.trim()).filter(Boolean);
-    const bad = failOn.filter((x) => !['lost', 'violation', 'new', 'removed'].includes(x));
-    if (bad.length) throw new UsageError(`--fail-on: unknown ${bad.join(', ')} (use lost, violation, new, removed)`);
-    const diff = await compare(driver, base, result, { failOn });
-    diff.incomplete = incomplete;
-    const save = (name, trace, extra) => {
-      const f = join(outDir, 'witnesses', `${name.replace(/[^\w.-]+/g, '_').slice(0, 100)}.json`);
-      writeFileSync(f, witnessJson({ reachgate: 1, target: result.target, ...extra, length: trace.length, trace: trace.map((a) => ({ label: driver.label(a), action: a })) }));
-      return rel(f);
+
+    const reportObj = {
+      reachgate: 2,
+      tool: VERSION,
+      source: fileSpec,
+      verdict: overall,
+      exitCode: exitCodeOf(overall),
+      traceHtml: traceHtmlPath,
+      results: results.map(sanitizeResult),
     };
-    for (const x of diff.lost) x.witnessFile = save(`lost_${x.label}`, x.baselineWitness, { kind: 'baseline-label', label: x.label, note: x.diagnosis.text });
-    for (const x of diff.regressed) x.witnessFile = witnessFiles[x.id];
-    const md = diffMarkdown(diff, { target: result.target, driver });
-    const diffJson = { reachgate: 1, tool: VERSION, target: result.target, baseline: rel(baselineFile), ...diff, exitCode: diff.verdict === 'pass' ? EXIT.PASS : EXIT.FAIL };
-    if (result.violations.some((v) => v.replayed === false) || (incomplete && diffJson.exitCode === EXIT.PASS)) diffJson.exitCode = EXIT.ERROR;
-    writeFileSync(join(outDir, 'diff.json'), JSON.stringify(diffJson, null, 1) + '\n');
-    writeFileSync(join(outDir, 'diff.md'), md);
-    if (flags.json) say(JSON.stringify(diffJson, null, 1));
-    else {
-      say(md.trimEnd());
-      for (const w of result.warnings) warn(`warning: ${w}`);
-      say('', `diff: ${rel(join(outDir, 'diff.md'))} · json: ${rel(join(outDir, 'diff.json'))}`);
+    writeFileSync(join(outDir, 'report.json'), JSON.stringify(reportObj, null, 2) + '\n');
+    writeFileSync(join(outDir, 'report.md'), suiteMarkdown(fileSpec, results, { traceHtmlPath }));
+
+    if (flags.json) {
+      say(JSON.stringify(reportObj, null, 2));
+    } else {
+      for (const r of results) {
+        say(r.text);
+        say('');
+      }
+      if (!flags.quiet) {
+        say(`report: ${rel(join(outDir, 'report.md'))}${traceHtmlPath ? ` · trace viewer: ${traceHtmlPath}` : ''}`);
+      }
     }
-    return diffJson.exitCode;
+    return reportObj.exitCode;
   } catch (e) {
     if (e instanceof UsageError || e?.usage) {
       warn(`reachgate: ${e.message}`);
       return EXIT.USAGE;
     }
+    if (e instanceof LoadError) {
+      warn(`reachgate: could not load checks: ${e.message}`);
+      return EXIT.INCOMPLETE;
+    }
     warn(`reachgate: could not measure: ${e?.message ?? e}`);
     if (process.env.REACHGATE_DEBUG) warn(e?.stack ?? '');
-    return EXIT.ERROR;
-  } finally {
-    await driver?.close();
+    return EXIT.INCOMPLETE;
   }
 }
 
-async function inspect(driver, say) {
-  const s = await driver.initial();
-  const info = await driver.visit(s);
-  const short = (x) => { const c = canonical(x); return c.length > 400 ? c.slice(0, 400) + '…' : c; };
-  say(`target: ${driver.name} (${driver.kind}${driver.source ? ': ' + driver.source : ''})`);
-  say(`invariants: ${[...driver.invariantIds, ...driver.transitionIds].join(', ') || '(none: add some, or reachgate only checks no-crash)'}`);
-  say(`deadlock detection: ${driver.deadlock ? 'on (isTerminal is defined)' : `off (define ${driver.kind === 'adapter' ? 'is_terminal (Python helper) or report terminal in visit' : 'isTerminal'} to turn it on)`}`);
-  say(`initial state: ${short(s)}`);
-  say(`  hash ${info.hash}${info.cell ? ` · cell ${info.cell}` : ''}`);
-  say(`  labels: ${info.labels.join(', ') || '(none in this state; labels come from observe(state), which names behaviour for the baseline)'}`);
-  say(`  violations: ${info.violations.map((v) => v.id).join(', ') || 'none'}`);
-  say(`  ${info.actions.length} action(s):`);
-  for (const a of info.actions.slice(0, 20)) {
-    const r = await driver.step(s, a);
-    if (r.crash) { say(`    ${driver.label(a)}  →  CRASH: ${r.crash}`); continue; }
-    const ni = await driver.visit(r.state);
-    say(`    ${driver.label(a)}  →  ${ni.hash === info.hash ? 'same state' : 'new state'}${ni.violations.length || r.violations.length ? ` (violates ${[...r.violations, ...ni.violations].map((v) => v.id).join(', ')})` : ''}`);
+async function runReplay({ targetArg, tokenOrFile, configDir, cwd, cfgOpts, cliOpts, flags, say }) {
+  let schedule, checkName = null, fileSpec = targetArg;
+  const maybePath = resolve(cwd, tokenOrFile);
+  if (existsSync(maybePath)) {
+    const data = JSON.parse(readFileSync(maybePath, 'utf8'));
+    schedule = data.schedule ?? data;
+    if (schedule && data.error != null && schedule.expectedError == null) {
+      schedule = { ...schedule, expectedError: String(data.error) };
+    }
+    checkName = data.check ?? schedule?.check ?? null;
+    if (!fileSpec && data.source) fileSpec = data.source;
+  } else {
+    schedule = decodeSchedule(tokenOrFile);
+    checkName = schedule?.check ?? null;
   }
-  if (info.actions.length > 20) say(`    … and ${info.actions.length - 20} more`);
-  if (!info.actions.length) say('    (none: affordances(initial) returned nothing, so there is nothing to explore)');
+  if (!fileSpec) throw new UsageError('replay needs a check file: reachgate replay <file> <token>');
+
+  const r = await withIsolatedStdout(flags.json, async () => {
+    const checks = await loadChecks(fileSpec, existsSync(resolve(cwd, fileSpec.split('#')[0])) ? cwd : configDir);
+    const explicitSingleExport = fileSpec.includes('#') && checks.length === 1;
+    let target;
+    if (checkName) {
+      target = checks.find((c) => c.name === checkName) ?? (explicitSingleExport ? checks[0] : null);
+      if (!target) {
+        throw new LoadError(`check "${checkName}" not found in ${fileSpec} (available: ${checks.map((c) => c.name).join(', ')})`);
+      }
+    } else if (checks.length > 1) {
+      throw new UsageError(`replay token does not specify a check name and ${fileSpec} has multiple checks (${checks.map((c) => c.name).join(', ')}); pass ${fileSpec}#<export> or a saved replay JSON file`);
+    } else {
+      target = checks[0];
+    }
+    return verify(target.name, target.fn, { ...cfgOpts, ...target.options, ...cliOpts, replay: schedule, coverage: false });
+  });
+  if (flags.json) {
+    say(JSON.stringify(sanitizeResult(r), null, 2));
+  } else if (r.errorMismatch) {
+    say(`DIFFERENT FAILURE (did not reproduce original bug): ${r.name}`);
+    say(`  Expected error: ${r.errorMismatch.expected}`);
+    say(`  Actual error:   ${r.errorMismatch.actual}`);
+    say('');
+    say(r.text);
+  } else if (r.diverged || r.verdict === 'incomplete') {
+    say(r.text);
+  } else if (r.failure) {
+    say(`REPRODUCED: ${r.name}`);
+    say('');
+    say(r.text);
+  } else {
+    say(`NOT REPRODUCED (fixed?): ${r.name} — the recorded schedule replayed cleanly without failing.`);
+  }
+  // Replay exit codes: 0 = reproduced exact bug, 1 = no longer fails (fixed), 3 = diverged / mismatched / incomplete
+  if (r.diverged || r.verdict === 'incomplete' || r.errorMismatch) return EXIT.INCOMPLETE;
+  return r.failure ? EXIT.PASS : EXIT.FAIL;
+}
+
+function runExportTest(pos, flags, cwd, say) {
+  const replayFile = pos[0];
+  if (!replayFile) throw new UsageError('export-test needs a saved replay file: reachgate export-test .reachgate/replays/<check>.json');
+  const abs = resolve(cwd, replayFile);
+  if (!existsSync(abs)) throw new UsageError(`replay file not found: ${abs}`);
+  const data = JSON.parse(readFileSync(abs, 'utf8'));
+  const format = flags.format ?? 'node';
+  const mode = flags.standalone ? 'standalone' : 'auto';
+  const code = exportTest(data.check ?? 'regression', data, { format, mode });
+  if (flags.out) {
+    const dest = resolve(cwd, flags.out);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, code);
+    say(`wrote ${relative(cwd, dest) || dest} (${format})`);
+  } else {
+    say(code.trimEnd());
+  }
   return EXIT.PASS;
 }
 
-async function replayCmd(driver, file, say, flags) {
-  if (!existsSync(file)) throw new UsageError(`witness not found: ${file}`);
-  const w = JSON.parse(readFileSync(file, 'utf8'));
-  const trace = actionsOf(w);
-  const r = await replay(driver, trace);
-  const at = new Map();
-  for (const v of r.violations) (at.get(v.at) ?? at.set(v.at, []).get(v.at)).push(v);
-  const newLabels = new Map();
-  for (const [l, i] of r.labelAt) if (!l.startsWith('action:')) (newLabels.get(i) ?? newLabels.set(i, []).get(i)).push(l);
-  const lines = [];
-  const show = (i) => {
-    for (const l of newLabels.get(i) ?? []) lines.push(`       + ${l}`);
-    for (const v of at.get(i) ?? []) lines.push(`       ✗ ${v.id}${v.message ? ': ' + v.message : ''}`);
-  };
-  lines.push(`replaying ${trace.length} step(s) on ${driver.name}${w.id ? ` (recorded violation: ${w.id})` : ''}`);
-  lines.push('  0. initial()');
-  show(0);
-  const upto = r.ok ? trace.length : r.divergence.at + (r.divergence.reason === 'crashed' ? 1 : 0);
-  for (let i = 0; i < upto; i++) {
-    lines.push(`${String(i + 1).padStart(3)}. ${driver.label(trace[i])}`);
-    show(i + 1);
-  }
-  let code;
-  if (!r.ok) {
-    lines.push(r.divergence.reason === 'not-offered'
-      ? `DIVERGED at step ${r.divergence.at + 1}: ${r.divergence.action} is not offered. Offered: ${r.divergence.offered.join(', ') || '(nothing)'}`
-      : `DIVERGED at step ${r.divergence.at + 1}: ${r.divergence.action} threw before the end of the trace`);
-    code = EXIT.ERROR;
-  } else if (w.id) {
-    const hit = r.violations.find((v) => v.id === w.id);
-    lines.push(hit ? `REPRODUCED: ${w.id} at step ${hit.at}` : `NOT REPRODUCED: the trace replays, but ${w.id} no longer happens (fixed?)`);
-    code = hit ? EXIT.PASS : EXIT.FAIL;
-  } else if (w.label) {
-    const ok = r.labels.has(w.label);
-    lines.push(ok ? `REACHED: ${w.label} at step ${r.labelAt.get(w.label)}` : `NOT REACHED: the trace replays, but ${w.label} is not reached along it${w.note ? ` (${w.note})` : ''}`);
-    code = ok ? EXIT.PASS : EXIT.FAIL;
-  } else {
-    lines.push('REPLAYED: every step was offered and applied');
-    code = EXIT.PASS;
-  }
-  if (flags.json) say(JSON.stringify({ ok: r.ok, divergence: r.divergence ?? null, violations: r.violations, labels: [...r.labelAt].map(([label, at]) => ({ label, at })), exitCode: code }, null, 1));
-  else say(lines.join('\n'));
-  return code;
-}
-
-function init(flags, cwd, say) {
-  const lang = flags.lang ?? 'js';
-  if (!['js', 'python'].includes(lang)) throw new UsageError(`--lang must be js or python, got "${lang}"`);
-  const files = lang === 'js'
-    ? [['reachgate.target.mjs', 'target.mjs']]
-    : [['reachgate_target.py', 'target.py'], ['reachgate_adapter.py', null]];
+function runInit(flags, cwd, say) {
+  const isTs = !!flags.ts;
+  const checkFile = isTs ? 'reachgate.checks.ts' : 'reachgate.checks.mjs';
+  const tplFile = join(ROOT, 'templates', isTs ? 'check.ts' : 'check.mjs');
+  const destCheck = join(cwd, checkFile);
+  const destCfg = join(cwd, 'reachgate.config.json');
   const written = [];
-  for (const [name, tpl] of files) {
-    const dest = join(cwd, name);
-    if (existsSync(dest) && !flags.force) throw new UsageError(`${name} already exists (use --force to overwrite)`);
-    if (tpl) copyFileSync(join(ROOT, 'templates', tpl), dest);
-    else copyFileSync(join(ROOT, 'adapters', 'python', 'reachgate_adapter.py'), dest);
-    written.push(name);
+
+  if (existsSync(destCheck) && !flags.force) {
+    throw new UsageError(`${checkFile} already exists (use --force to overwrite)`);
   }
-  const cfg = join(cwd, 'reachgate.config.json');
-  if (!existsSync(cfg) || flags.force) {
-    writeFileSync(cfg, JSON.stringify({ target: lang === 'js' ? './reachgate.target.mjs' : './reachgate_target.py', strategy: 'bfs', maxSteps: 200000, maxStates: 100000, baseline: 'reachgate.baseline.json', out: '.reachgate' }, null, 2) + '\n');
+  copyFileSync(tplFile, destCheck);
+  written.push(checkFile);
+
+  if (!existsSync(destCfg) || flags.force) {
+    writeFileSync(
+      destCfg,
+      JSON.stringify({ checks: `./${checkFile}`, maxPreemptions: 2, maxSchedules: 2000, maxFaultsPerRun: 2, out: '.reachgate' }, null, 2) + '\n',
+    );
     written.push('reachgate.config.json');
   }
+
   say(`wrote ${written.join(', ')}`);
   say('next:');
-  say(`  1. edit ${files[0][0]}: point initial/affordances/step at your code, add invariants`);
-  say('  2. reachgate inspect        check the wiring');
-  say('  3. reachgate explore        find violations');
-  say('  4. reachgate baseline       record behaviour (commit reachgate.baseline.json; add .reachgate/ to .gitignore)');
-  say('  5. reachgate check          after every change: the gate');
+  say(`  1. edit ${checkFile}: wire your real async code with sim.store / sim.service / sim.fn`);
+  say('  2. reachgate run                 find race conditions & check outcomes');
+  say('  3. reachgate diff --base main    compare PR behavior against main');
   return EXIT.PASS;
+}
+
+function sanitizeResult(r) {
+  return {
+    name: r.name,
+    verdict: r.verdict,
+    ok: r.ok,
+    schedulesRun: r.schedulesRun,
+    exhaustive: r.exhaustive,
+    stoppedBy: r.stoppedBy,
+    incompleteReasons: r.incompleteReasons,
+    errorMismatch: r.errorMismatch ?? null,
+    ms: r.ms,
+    outcomes: Object.keys(r.outcomes ?? {}),
+    expectedOutcomes: r.expectedOutcomes ?? [],
+    missingOutcomes: r.missingOutcomes ?? [],
+    coverage: r.coverage ?? null,
+    replayToken: r.replayToken ?? null,
+    replayFile: r.replayFile ?? null,
+    failure: r.failure ? {
+      error: String(r.failure.error?.message ?? r.failure.error),
+      reproducible: r.failure.reproducible,
+      shrunk: r.failure.shrunk,
+      steps: r.failure.schedule?.steps ?? [],
+      trace: (r.failure.run?.trace ?? []).map((e) => ({ task: e.task, op: e.op, text: e.text })),
+    } : null,
+  };
+}
+
+function sanitizeForJson(obj) {
+  return JSON.parse(JSON.stringify(obj, (k, v) => (v instanceof Error ? v.message : v)));
 }

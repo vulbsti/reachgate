@@ -1,193 +1,232 @@
-// Type definitions for reachgate. The implementation is plain ES modules in src/.
+export type Verdict = 'pass' | 'fail' | 'incomplete';
+export type FaultKind = 'timeout' | 'error';
 
-/** An invariant result: true/undefined/null = holds, false = violated, string = violated with this message. */
-export type Verdict = boolean | string | null | undefined | { ok: boolean; message?: string };
+export interface SimClock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  advance(ms: number): void;
+}
 
-export interface Target<S = any, A = any> {
+export interface SimStore<T = Record<string, any>> {
+  get<K extends keyof T & string>(key: K): Promise<T[K] | undefined>;
+  get(key: string): Promise<any>;
+  has(key: string): Promise<boolean>;
+  keys(): Promise<string[]>;
+  set<K extends keyof T & string>(key: K, value: T[K]): Promise<T[K]>;
+  set(key: string, value: any): Promise<any>;
+  delete(key: string): Promise<boolean>;
+  atomic<R = any>(key: string, updater: (cur: any) => { next?: any; result: R } | any): Promise<R>;
+  peek<K extends keyof T & string>(key: K): T[K] | undefined;
+  peek(key: string): any;
+  snapshot(): T;
+}
+
+export interface WrapFunctionOptions {
   name?: string;
-  /** The start state. Must be deterministic. */
-  initial(): S;
-  /** Every action possible in state s (user input, timers, network replies...). */
-  affordances(s: S): A[];
-  /** Apply one action with your real code. reachgate passes a copy of s, so mutating it is fine. */
-  step(s: S, a: A): S;
-  /** Must hold in every reachable state. */
-  invariants?: Record<string, (s: S) => Verdict>;
-  /** Must hold on every transition. */
-  transitions?: Record<string, (prev: S, a: A, next: S) => Verdict>;
-  /** Labels naming behaviour in s; the baseline records which labels are reachable. */
-  observe?(s: S): string[];
-  /** Exact identity for dedupe (default: canonical JSON of s). */
-  hash?(s: S): unknown;
-  /** Coarse cell for Go-Explore's archive (default: hash). */
-  abstract?(s: S): unknown;
-  /** Defining this turns on deadlock detection: a non-terminal state with no actions is a violation. */
-  isTerminal?(s: S): boolean;
-  /** How an action prints in witnesses and labels (default: canonical JSON). */
-  label?(a: A): string;
-  /** Deep copy (default: structuredClone). */
-  clone?(s: S): S;
-  /** Human descriptions of invariants, shown in reports. */
-  describe?: Record<string, string>;
+  faults?: FaultKind[];
+  key?: (...args: any[]) => string;
+  twoPhase?: boolean;
+  formatArgs?: (...args: any[]) => string;
 }
 
-export interface Violation { id: string; message?: string }
-
-export interface VisitInfo {
-  actions: unknown[];
-  violations: Violation[];
-  labels: string[];
-  hash: string;
-  cell: string | null;
-  terminal: boolean;
+export interface WrapServiceOptions {
+  name?: string;
+  faults?: FaultKind[] | Record<string, FaultKind[]>;
+  key?: (...args: any[]) => string;
+  twoPhase?: boolean;
 }
 
-/** The uniform async interface the explorer uses for in-process and adapter targets. */
-export interface Driver {
-  name: string;
-  source: string | null;
-  kind: 'in-process' | 'adapter';
-  invariantIds: string[];
-  transitionIds: string[];
-  deadlock: boolean;
-  describe: Record<string, string>;
-  label(a: unknown): string;
-  clone(s: unknown): unknown;
-  initial(): Promise<unknown>;
-  visit(s: unknown): Promise<VisitInfo>;
-  step(s: unknown, a: unknown): Promise<{ state: unknown; violations: Violation[]; crash?: undefined } | { crash: string }>;
-  close(): Promise<void>;
+export interface SimHandle {
+  clock: SimClock;
+  random(): number;
+  uuid(): string;
+  fn<F extends (...args: any[]) => any>(func: F, opts?: WrapFunctionOptions): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
+  fetch<F extends (...args: any[]) => any>(handler: F, opts?: Omit<WrapFunctionOptions, 'formatArgs'>): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
+  choice<T>(label: string, options: readonly T[]): T;
+  observe(label: string): string;
+  outcome(label: string): void;
+  expectOutcome<T>(actual: T, allowed: readonly T[]): void;
+  store<T extends Record<string, any> = Record<string, any>>(initial?: T, opts?: { name?: string }): SimStore<T>;
+  service<T extends Record<string, any>>(impl: T, opts?: WrapServiceOptions): T;
+  concurrent(tasks: Record<string, () => Promise<any> | any> | Array<() => Promise<any> | any>): Promise<any[]>;
 }
 
-export interface ExploreOptions {
-  strategy?: 'bfs' | 'go-explore';
-  maxSteps?: number;
-  maxStates?: number;
-  maxSeconds?: number;
-  maxDepth?: number;
+export interface VerifyOptions {
+  maxPreemptions?: number;
+  maxSchedules?: number;
+  maxFaultsPerRun?: number;
   seed?: number;
-  /** go-explore: at most this many steps per return to a cell. */
-  rollout?: number;
-  /** Include "action:<label>" for every offered action in the signature (default true). */
-  actionLabels?: boolean;
-  /** Keep exploring from states that violate an invariant (default false). */
-  expandViolations?: boolean;
-  /** go-explore: shrink witnesses to 1-minimal (default true). */
+  captureGlobals?: boolean;
+  coverage?: boolean;
   shrink?: boolean;
-  /** Replay every witness twice to prove it reproduces (default true). */
-  verify?: boolean;
-  onProgress?(stats: Stats & { violations: number; labels: number }): void;
+  shrinkTasks?: boolean;
+  verifyDeterminism?: boolean;
+  checkMissingOutcomes?: boolean;
+  expectOutcomes?: string[];
+  replay?: string | SemanticSchedule;
+  cwd?: string;
+  ignoreCoverage?: string[];
 }
 
-export interface Stats {
-  steps: number;
-  states: number;
-  cells: number;
-  depth: number;
-  /** States not explored further because they violate an invariant (0 with expandViolations). */
-  unexpanded: number;
-  stoppedBy: 'steps' | 'states' | 'time' | 'exhausted';
-  exhaustive: boolean;
-  ms: number;
-  firstViolation: { id: string; steps: number; states: number; ms: number } | null;
+export interface SemanticStep {
+  kind: 'schedule' | 'fault' | 'choice';
+  task?: string;
+  op?: string;
+  resource?: string;
+  label: string;
+  seq?: number;
+  option?: string;
 }
 
-export interface Witness {
-  id: string;
-  message: string;
-  count: number;
-  length: number;
-  /** True only for BFS witnesses: no shorter trace exists. */
-  shortest: boolean;
-  minimal: 'shortest' | '1-minimal' | 'none';
-  first: { steps: number; states: number; ms: number };
-  shrunk: { from: number; to: number; replays: number } | null;
-  /** False if replaying the witness did not reproduce the violation (nondeterministic target). */
-  replayed?: boolean;
-  trace: unknown[];
+export interface SemanticSchedule {
+  seed?: number;
+  check?: string;
+  captureGlobals?: boolean;
+  expectedError?: string;
+  steps?: SemanticStep[];
+  choices?: number[];
+  excludedTasks?: string[];
 }
 
-export interface ExploreResult {
-  target: string;
-  options: Required<Pick<ExploreOptions, 'strategy' | 'seed' | 'maxSteps' | 'maxStates' | 'maxSeconds'>> & { maxDepth: number | null; rollout?: number };
-  stats: Stats;
-  invariants: { id: string; description: string; status: 'holds' | 'violated' }[];
-  violations: Witness[];
-  /** label -> shortest trace found that reaches it */
-  labels: Record<string, unknown[]>;
-  warnings: string[];
+export interface TraceEvent {
+  task: string;
+  taskId: string;
+  op: string;
+  resource: string;
+  text: string;
+  key?: string;
+  time: number;
+  eventSeq: string;
+  postEffectTimeout?: boolean;
+  serviceCall?: string;
 }
 
-export interface ReplayResult {
+export interface FileCoverage {
+  file: string;
+  covered: number;
+  total: number;
+  percent: number;
+  uncoveredLines: number[];
+  uncalledFunctions: Array<{ name: string; line: number }>;
+}
+
+export interface VerifyFailure {
+  error: unknown;
+  run: {
+    ok: boolean;
+    error: unknown;
+    trace: TraceEvent[];
+    outcomes: string[];
+    preemptions: number;
+    yields: number;
+    tasks: string[];
+  };
+  schedule: SemanticSchedule;
+  reproducible: boolean;
+  shrunk: boolean;
+}
+
+export interface VerifyResult {
+  name: string;
   ok: boolean;
-  divergence?: { at: number; reason: 'not-offered' | 'crashed'; action: string; offered?: string[]; message?: string };
-  violations: (Violation & { at: number })[];
-  labels: Set<string>;
-  labelAt: Map<string, number>;
-  hashes: string[];
-  finalHash: string | null;
+  verdict: Verdict;
+  replayed: boolean;
+  diverged: boolean;
+  errorMismatch: { expected: string; actual: string } | null;
+  schedulesRun: number;
+  maxPreemptions: number;
+  maxFaultsPerRun: number;
+  exhaustive: boolean;
+  stoppedBy: string;
+  incompleteReasons: string[];
+  neverSettledCalls: string[];
+  ms: number;
+  failure: VerifyFailure | null;
+  replayToken: string | null;
+  replayFile?: string;
+  outcomes: Record<string, SemanticSchedule>;
+  sequenceObservations: Record<string, { values: string[]; schedule: SemanticSchedule }>;
+  expectedOutcomes: string[];
+  missingOutcomes: string[];
+  coverage: FileCoverage[] | null;
+  text: string;
+}
+
+export interface BehaviorChange {
+  sequence: string;
+  before: string;
+  after: string;
+  schedule: SemanticSchedule;
+}
+
+export interface LostOutcome {
+  outcome: string;
+  baseSchedule: SemanticSchedule;
+  diverged: boolean;
+  replayError: string | null;
+  replayOutcomes: string[];
+  replayTrace: TraceEvent[];
+}
+
+export interface BehavioralDiff {
+  name: string;
+  ok: boolean;
+  verdict: Verdict;
+  head: VerifyResult;
+  incompleteReasons: string[];
+  lostOutcomes: LostOutcome[];
+  unverifiedOutcomes: Array<{ outcome: string; replayError: string }>;
+  recoveredOutcomes: string[];
+  addedOutcomes: string[];
+  behaviorChanges: BehaviorChange[];
+  unmatchedSequences: Array<{ sequence: string; before: string }>;
+  stillMissingExpected: string[];
+  text: string;
+}
+
+export interface CheckDescriptor {
+  name: string;
+  fn: (sim: SimHandle) => Promise<void> | void;
+  options?: VerifyOptions;
+}
+
+export class TimeoutError extends Error {
+  code: string;
+}
+export class DeadlockError extends Error {
+  waiting: string[];
+}
+export class UncontrolledWaitError extends Error {
+  waiting: string[];
+}
+export class ReplayDivergedError extends Error {
+  step: number;
+  expected: string;
   offered: string[];
-  crashed: boolean;
 }
-
-export interface Baseline {
-  reachgate: 1;
-  tool?: string;
-  target: string;
-  options: ExploreResult['options'];
-  stats: { states: number; steps: number; exhaustive: boolean; stoppedBy: Stats['stoppedBy'] };
-  invariants: Record<string, 'holds' | 'violated'>;
-  labels: Record<string, unknown[]>;
-}
-
-export type FailOn = 'lost' | 'violation' | 'new' | 'removed';
-
-export interface Diff {
-  verdict: 'pass' | 'fail';
-  reasons: string[];
-  failOn: FailOn[];
-  lost: { label: string; baselineWitness: unknown[]; diagnosis: { reason: string; step: number; action?: string; offered?: string[]; text: string }; witnessFile?: string }[];
-  added: { label: string; witness: unknown[] }[];
-  recovered: { label: string; via: string; length: number }[];
-  regressed: { id: string; before: string; message: string; witness: unknown[]; length: number; shortest: boolean; witnessFile?: string }[];
-  fixed: { id: string }[];
-  stillViolated: { id: string; message: string; witness: unknown[]; length: number }[];
-  removedInvariants: string[];
-  stats: { before: Baseline['stats']; after: Baseline['stats'] };
-}
-
-export declare const EXIT: { PASS: 0; FAIL: 1; USAGE: 2; ERROR: 3 };
-export declare const DEFAULTS: Required<Omit<ExploreOptions, 'onProgress'>>;
-export declare const PROTOCOL_VERSION: 1;
-export declare const BASELINE_FORMAT: 1;
-
-export declare class TargetError extends Error {
-  fatal: boolean;
+export class LoadError extends Error {
   usage: boolean;
 }
 
-export declare function defineTarget<S, A>(t: Target<S, A>): Target<S, A>;
-export declare function inProcessDriver(t: Target, opts?: { source?: string }): Driver;
-export declare function adapterDriver(cmd: string | string[], opts?: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<Driver>;
-export declare function loadDriver(spec: { target?: string; cmd?: string | string[]; cwd?: string; timeoutMs?: number }): Promise<Driver>;
-export declare function splitCommand(cmd: string | string[]): string[];
-export declare function explore(driver: Driver, options?: ExploreOptions): Promise<ExploreResult>;
-export declare function replay(driver: Driver, trace: unknown[], opts?: { actionLabels?: boolean }): Promise<ReplayResult>;
-export declare function shrink(driver: Driver, trace: unknown[], id: string, opts?: { maxReplays?: number }): Promise<{ trace: unknown[]; replays: number; shrunk: boolean; budgetHit?: boolean }>;
-export declare function signature(result: ExploreResult, opts?: { version?: string }): Baseline;
-export declare function compare(driver: Driver, baseline: Baseline, result: ExploreResult, opts?: { failOn?: FailOn[] }): Promise<Diff>;
-export declare function exploreOptionsOf(baseline: Baseline): ExploreOptions;
-export declare function traceOf(node: unknown): unknown[];
-export declare function exitCodeOf(result: ExploreResult): 0 | 1 | 3;
-export declare function summaryLine(result: ExploreResult): string;
-export declare function exploreMarkdown(result: ExploreResult, opts: { witnessFiles?: Record<string, string>; driver: Driver }): string;
-export declare function diffMarkdown(diff: Diff, opts: { target: string; driver: Driver }): string;
-export declare function judge(v: Verdict): string | null;
-export declare function canonical(v: unknown): string;
-export declare function digest(v: unknown): string;
+export const EXIT: { readonly PASS: 0; readonly FAIL: 1; readonly USAGE: 2; readonly INCOMPLETE: 3 };
+export const EXPLORE_DEFAULTS: Required<Pick<VerifyOptions, 'maxPreemptions' | 'maxSchedules' | 'maxFaultsPerRun' | 'seed' | 'captureGlobals' | 'coverage' | 'shrink' | 'shrinkTasks' | 'verifyDeterminism' | 'checkMissingOutcomes'>>;
+export const SNAPSHOT_FORMAT: 2;
 
-/** Explore an in-process target (or a driver). */
-export declare function run(target: Target | Driver, options?: ExploreOptions): Promise<ExploreResult>;
-export declare function replayTrace(target: Target | Driver, trace: unknown[]): Promise<ReplayResult>;
-export declare function recordBaseline(target: Target | Driver, options?: ExploreOptions): Promise<Baseline>;
-export declare function checkBaseline(target: Target | Driver, baseline: Baseline, options?: ExploreOptions & { failOn?: FailOn[] }): Promise<{ result: ExploreResult; diff: Diff }>;
+export function verify(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
+export function assertVerified(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
+export function defineCheck(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): CheckDescriptor;
+export function defineSuite(checks: CheckDescriptor[] | Record<string, ((sim: SimHandle) => Promise<void> | void) | CheckDescriptor>): CheckDescriptor[];
+export function compareBehavioralDiff(name: string, baseResult: VerifyResult, headFn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<BehavioralDiff>;
+export function exportTest(
+  name: string,
+  resultOrReplay: VerifyResult | Record<string, any>,
+  options?: { format?: 'node' | 'vitest'; mode?: 'auto' | 'replay' | 'standalone'; source?: string; reachgateImport?: string },
+): string;
+export function renderTraceHtml(results: VerifyResult[], options?: { title?: string }): string;
+export function encodeSchedule(schedule: SemanticSchedule): string;
+export function decodeSchedule(token: string): SemanticSchedule;
+export function formatResult(name: string, result: VerifyResult): string;
+export function formatDiff(name: string, diff: BehavioralDiff): string;
+export function diagnoseFailure(run: VerifyFailure['run']): string | null;
+export function verifyTest(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): any;
+export function createVerifyTest(runnerTest: (name: string, fn: () => Promise<void>) => any): (name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions) => any;

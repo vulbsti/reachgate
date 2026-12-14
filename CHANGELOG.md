@@ -1,32 +1,17 @@
 # Changelog
 
-All notable changes to this project are documented in this file.
+All notable changes to reachgate are documented here.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.2.0] - 2026-12-14
 
-## [Unreleased]
+Complete architectural rewrite from synchronous JSON state-machine exploration to a **compiler-style async race, fault, and behavioral diff verifier** for JavaScript & TypeScript:
+
+- **Deterministic async runtime (`src/sim.mjs`):** `sim.concurrent`, `sim.store` (with `atomic`, `get`, `set`, `has`, `keys`, `delete`, `peek`), 1-line `sim.fn` / `sim.fetch` / `sim.service` wrappers with 2-phase yields (before request and after side effect / before reply) and `timeout` / `error` fault injection, scoped `sim.clock` / `sim.random` / `sim.uuid` (opt-in `captureGlobals`), `AsyncLocalStorage` auto-attribution, deadlock detection, and root-cause failure diagnosis.
+- **Exact bounded schedule explorer (`src/explore.mjs`):** Iterative preemption-bounded exploration with zero speculative pruning, honest 3-state verdicts (`PASS` / `FAIL` / `INCOMPLETE` on budget caps or permanently unsettled calls), semantic replay steps (`ReplayDivergedError`), sound fault+preemption shrinking (opt-in task dropping), and mandatory double-replay determinism verification.
+- **Sequence → observation behavioral diff (`src/diff.mjs`):** `compareBehavioralDiff` and git-native `reachgate diff --base <ref>` (temporary worktree, no committed baseline file) comparing both outcome reachability (with witness-replay recovery) and observations at identical event sequences.
+- **Developer experience:** First-class `reachgate/node-test` and `reachgate/vitest` adapters, native `.ts` loading on Node 22.6+, zero-dependency V8 coverage reporting (`src/coverage.mjs`), self-contained interactive swimlane trace viewer `.reachgate/trace.html` (`src/trace-html.mjs`), and standalone zero-dependency regression test export (`reachgate export-test`).
+- **Real-world examples:** Replaced toy demos with `checkout-race`, `agent-orchestrator` (2 parallel tools + cancel), `history-loader` (T3 Code PR #48541 pattern), and `lease-expiry` (virtual clock TTL).
 
 ## [0.1.0] - 2026-11-06
 
-### Added
-
-- CLI commands `explore`, `baseline`, `check`, `replay`, `inspect` and `init`.
-- Exploration strategies: breadth-first search (default) and Go-Explore, with step,
-  state, wall-clock time and depth budgets.
-- Replayable witness traces for every invariant violation: shortest for BFS,
-  1-minimal (delta-debugging shrunk) for Go-Explore, each verified by replaying it twice.
-- JSON and Markdown reports in `.reachgate/`, and CI exit codes: 0 pass, 1 fail,
-  2 usage or config error, 3 could not measure.
-- Baseline gate: `baseline` records the reachable-behaviour signature and `check` diffs
-  against it, replaying the old witness before declaring a label lost.
-- JSON-over-stdio adapter protocol v1 and a zero-dependency Python helper
-  (`adapters/python/reachgate_adapter.py`).
-- Examples: dungeon game, todo reducer, auth session, Python checkout.
-- Agent skill for coding agents.
-- `--require-exhaustive`: a search that stopped on a budget exits 3 with an INCOMPLETE verdict instead of passing.
-- Verdict lines never say PASS when the exit code isn't 0 (INCOMPLETE, COULD NOT MEASURE).
-- The previous run's witnesses are kept in `.reachgate/witnesses/previous/`, so `replay` can confirm a fix.
-
-[Unreleased]: https://github.com/vulbsti/reachgate/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/vulbsti/reachgate/releases/tag/v0.1.0
+Initial release (synchronous BFS / Go-Explore explicit-state verifier with JSON baseline diff and Python stdio adapter).

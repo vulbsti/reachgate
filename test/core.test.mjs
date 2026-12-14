@@ -1,172 +1,565 @@
-// Core behaviour: the claims the README makes about the explorer, witnesses, the baseline gate and
-// exit codes. Example-specific tests live in test/example-*.test.mjs.
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { run, replayTrace, recordBaseline, checkBaseline, adapterDriver, canonical, inProcessDriver, shrink } from '../src/index.mjs';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { setTimeout as nativeWait } from 'node:timers/promises';
+import {
+  verify,
+  assertVerified,
+  encodeSchedule,
+  exportTest,
+  renderTraceHtml,
+  loadChecks,
+} from '../src/index.mjs';
+import { createVerifyTest } from '../src/vitest.mjs';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = join(ROOT, 'bin', 'reachgate.mjs');
+test('exact exploration checks all 4 of 4 independent sim.choice combinations (zero unsafe pruning)', async () => {
+  const seen = new Set();
+  const res = await verify('two independent choices', async (sim) => {
+    const retry = sim.choice('retry', [false, true]);
+    const cancel = sim.choice('cancel', [false, true]);
+    seen.add(`${retry},${cancel}`);
+    if (retry && cancel) throw new Error('Both inputs reached');
+    sim.outcome(`${retry},${cancel}`);
+  }, { coverage: false });
 
-// A number line 0..30. "+1" and "+2" move right, "-1" moves left. Reaching 13 is the bug.
-// Shortest path to 13 is 7 steps (six +2, one +1); random walks find much longer ones.
-const line = (extra = {}) => ({
-  name: 'line',
-  initial: () => ({ x: 0 }),
-  affordances: (s) => [...(s.x < 30 ? ['+1'] : []), ...(s.x < 29 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])],
-  step: (s, a) => ({ x: s.x + Number(a) }),
-  invariants: { 'not-13': (s) => s.x !== 13 || `x is ${s.x}` },
-  observe: (s) => (s.x % 10 === 0 ? [`ten:${s.x}`] : []),
-  ...extra,
+  assert.equal(res.verdict, 'fail');
+  assert.equal(res.ok, false);
+  assert.match(res.text, /Both inputs reached/);
+  assert.equal(seen.has('true,true'), true);
 });
 
-test('BFS: shortest witness, exhaustive space, and the witness replays', async () => {
-  const r = await run(line(), { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.length, 7);
-  assert.equal(v.shortest, true);
-  assert.equal(v.replayed, true);
-  assert.equal(r.stats.exhaustive, true);
-  assert.equal(r.stats.states, 31); // 0..30, every state visited once
-  const rep = await replayTrace(line(), v.trace);
-  assert.equal(rep.ok, true);
-  assert.deepEqual(rep.violations.map((x) => [x.id, x.at]), [['not-13', 7]]);
+test('hitting maxSchedules returns INCOMPLETE, never green PASS', async () => {
+  const res = await verify('budget limited', async (sim) => {
+    if (sim.choice('input', [0, 1])) throw new Error('Second branch');
+  }, { maxSchedules: 1, coverage: false });
+
+  assert.equal(res.ok, false);
+  assert.equal(res.verdict, 'incomplete');
+  assert.equal(res.stoppedBy, 'maxSchedules');
+  assert.match(res.text, /^INCOMPLETE/);
 });
 
-test('Go-Explore: same seed, same result; witness shrunk to 1-minimal but not claimed shortest', async () => {
-  const opts = { strategy: 'go-explore', maxSteps: 3000, seed: 3 };
-  const [a, b] = [await run(line(), opts), await run(line(), opts)];
-  assert.equal(canonical(a.violations.map((v) => v.trace)), canonical(b.violations.map((v) => v.trace)));
-  assert.equal(canonical(a.labels), canonical(b.labels));
-  const v = a.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.shortest, false);
-  assert.equal(v.minimal, '1-minimal');
-  assert.ok(v.shrunk.from >= v.length);
-  // 1-minimal: removing any single step breaks the witness
-  for (let i = 0; i < v.trace.length; i++) {
-    const cut = v.trace.filter((_, j) => j !== i);
-    const rep = await replayTrace(line(), cut);
-    assert.ok(!(rep.ok && rep.violations.some((x) => x.id === 'not-13' && x.at === cut.length)), `step ${i} was removable`);
+test('abandoned unsettled async call returns INCOMPLETE mechanically', async () => {
+  const res = await verify('abandoned request', async (sim) => {
+    const stuck = sim.fn(() => new Promise(() => {}), { name: 'stuckCall', twoPhase: false });
+    void stuck('A');
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'incomplete');
+  assert.equal(res.ok, false);
+  assert.ok(res.neverSettledCalls.some((c) => c.includes('stuckCall')));
+  assert.match(res.text, /never finished/);
+});
+
+test('semantic replay reproduces exact bug and rejects incompatible changed code', async () => {
+  const buggy = async (sim) => {
+    const db = sim.store({ x: 0 });
+    await sim.concurrent({
+      a: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+      b: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+    });
+    assert.equal(db.peek('x'), 2, 'lost update');
+  };
+
+  const fail = await verify('lost update', buggy, { coverage: false });
+  assert.equal(fail.verdict, 'fail');
+  assert.equal(fail.failure.reproducible, true);
+  // Default shrinker must NOT drop a task on a count===2 assertion
+  assert.deepEqual(fail.failure.schedule.excludedTasks, []);
+
+  const token = encodeSchedule(fail.failure.schedule);
+  const replayed = await verify('lost update', buggy, { replay: token, coverage: false });
+  assert.equal(replayed.verdict, 'fail');
+  assert.equal(replayed.schedulesRun, 1);
+
+  // Refactored code no longer reads 'x' — semantic replay must report diverged!
+  const refactored = async (sim) => {
+    const db = sim.store({ y: 0 });
+    await sim.concurrent({
+      a: async () => { await db.atomic('y', (v) => v + 1); },
+      b: async () => { await db.atomic('y', (v) => v + 1); },
+    });
+  };
+  const diverged = await verify('lost update', refactored, { replay: token, coverage: false });
+  assert.equal(diverged.verdict, 'incomplete');
+  assert.equal(diverged.diverged, true);
+  assert.match(diverged.text, /Replay diverged/);
+});
+
+test('uncontrolled async wait (native timer or unresolved Promise) returns INCOMPLETE, not false Deadlock', async () => {
+  const resTimer = await verify('native timer wait', async (sim) => {
+    await sim.concurrent({
+      request: async () => { await nativeWait(25); },
+    });
+  }, { coverage: false });
+
+  assert.equal(resTimer.verdict, 'incomplete');
+  assert.match(resTimer.text, /does not control/);
+
+  const resUnresolved = await verify('unresolved promise', async (sim) => {
+    const db = sim.store({ lockA: false });
+    await sim.concurrent({
+      taskA: async () => { await db.set('lockA', true); await new Promise(() => {}); },
+    });
+  }, { coverage: false });
+
+  assert.equal(resUnresolved.verdict, 'incomplete');
+  assert.match(resUnresolved.text, /does not control/);
+});
+
+test('sim.concurrent with 0 controlled async boundaries returns INCOMPLETE, never false green PASS', async () => {
+  const res = await verify('unwrapped concurrent', async (sim) => {
+    await sim.concurrent({
+      a: async () => 'one',
+      b: async () => 'two',
+    });
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'incomplete');
+  assert.match(res.text, /0 controlled async boundaries/);
+});
+
+test('semantic replay distinguishes repeated Promise.all calls in same task, rejects unconsumed steps, and preserves seed', async () => {
+  // 1. Promise.all([fetch('A'), fetch('B')]) in the same task — must replay B->A as B->A, never A->B!
+  const orders = [];
+  const parallelSameFn = async (sim) => {
+    const done = [];
+    const fetchPage = sim.fn(async (id) => { done.push(id); return id; }, { name: 'fetchPage' });
+    await sim.concurrent({
+      loader: async () => {
+        await Promise.all([fetchPage('A'), fetchPage('B')]);
+      },
+    });
+    orders.push(done.join('->'));
+    if (done.join('->') === 'B->A') throw new Error('B finished before A');
+  };
+
+  const found = await verify('same-task Promise.all', parallelSameFn, { coverage: false, shrink: false });
+  assert.equal(found.verdict, 'fail');
+  assert.match(found.text, /B finished before A/);
+
+  const token = encodeSchedule(found.failure.schedule);
+  orders.length = 0;
+  const replayed = await verify('same-task Promise.all', parallelSameFn, { replay: token, coverage: false });
+  assert.equal(replayed.verdict, 'fail');
+  assert.deepEqual(orders, ['B->A']);
+
+  // 2. Removing a decision leaves unconsumed trailing steps -> must report diverged!
+  const shorter = async (sim) => {
+    const fetchPage = sim.fn(async (id) => id, { name: 'fetchPage' });
+    await sim.concurrent({
+      loader: async () => { await fetchPage('A'); },
+    });
+  };
+  const trailing = await verify('same-task Promise.all', shorter, { replay: token, coverage: false });
+  assert.equal(trailing.verdict, 'incomplete');
+  assert.equal(trailing.diverged, true);
+  assert.match(trailing.text, /Replay diverged/);
+
+  // 3. Failure depending on --seed 7 preserves seed in encoded schedule and reproduces without passing seed again!
+  const seedDependent = async (sim) => {
+    const x = sim.random();
+    const pick = sim.choice('go', [false, true]);
+    if (pick && x > 0.5) throw new Error(`seed-hit:${x.toFixed(4)}`);
+  };
+  let pickedSeed = null;
+  let seedFail = null;
+  for (let s = 1; s <= 20; s++) {
+    const r = await verify('seeded', seedDependent, { seed: s, coverage: false });
+    if (r.verdict === 'fail' && s !== 1) {
+      pickedSeed = s;
+      seedFail = r;
+      break;
+    }
   }
+  assert.ok(pickedSeed && seedFail, 'expected a seed != 1 to trigger failure');
+  const seedToken = encodeSchedule(seedFail.failure.schedule);
+  // Replay with default seed option (not passing pickedSeed!) — schedule carries its own seed!
+  const seedReplayed = await verify('seeded', seedDependent, { replay: seedToken, coverage: false });
+  assert.equal(seedReplayed.verdict, 'fail');
+  assert.equal(seedReplayed.failure.error.message, seedFail.failure.error.message);
 });
 
-test('shrink: removes detours from a long witness', async () => {
-  const d = inProcessDriver(line());
-  const long = ['+1', '-1', '+2', '+2', '+1', '-1', '+2', '+2', '+2', '+2', '+1', '-1', '+1']; // reaches 13
-  const r = await shrink(d, long, 'not-13');
-  assert.ok(r.trace.length < long.length);
-  assert.equal(r.trace.reduce((x, a) => x + Number(a), 0), 13);
+test('diagnoseFailure reports observed facts only (does not invent idempotency claim when args match)', async () => {
+  const res = await verify('same-arg retry', async (sim) => {
+    const api = sim.service({ async charge() { return 'ok'; } }, { name: 'api', faults: { charge: ['timeout'] } });
+    await sim.concurrent({
+      caller: async () => {
+        try {
+          await api.charge('ord-1', 'SAME_KEY');
+        } catch {
+          await api.charge('ord-1', 'SAME_KEY');
+          throw new Error('downstream assertion');
+        }
+      },
+    });
+  }, { coverage: false, shrink: false });
+
+  assert.equal(res.verdict, 'fail');
+  assert.match(res.text, /with the same arguments/);
+  assert.doesNotMatch(res.text, /without reusing the same idempotency guard/);
 });
 
-test('replay refuses an action the code does not offer', async () => {
-  const rep = await replayTrace(line(), ['-1']);
-  assert.equal(rep.ok, false);
-  assert.equal(rep.divergence.reason, 'not-offered');
-  assert.deepEqual(rep.divergence.offered, ['+1', '+2']);
+test('virtual clock races 30s timeouts in <500ms without mutating globals by default', async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origRandom = Math.random;
+  const t0 = performance.now();
+
+  const res = await verify('lease expires mid-flight', async (sim) => {
+    const db = sim.store({ expired: false });
+    await sim.concurrent({
+      worker: async () => {
+        await sim.clock.sleep(10_000);
+        assert.equal(await db.get('expired'), false, 'Worker wrote after lease expired!');
+      },
+      expiryMonitor: async () => {
+        await sim.clock.sleep(5_000);
+        await db.set('expired', true);
+      },
+    });
+  }, { coverage: false });
+
+  assert.equal(globalThis.setTimeout, origSetTimeout);
+  assert.equal(Math.random, origRandom);
+  assert.equal(res.verdict, 'fail');
+  assert.ok(performance.now() - t0 < 500);
+  assert.match(res.text, /clock advanced \+5000ms/);
 });
 
-test('a nondeterministic target is caught: its witness is not reported as reproducible', async () => {
-  let calls = 0; // hidden state outside the target's state: exactly what breaks replay
-  const flaky = line({ invariants: { 'not-13': (s) => s.x !== 13 || ++calls > 1 || 'x is 13' } });
-  const r = await run(flaky, { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'not-13');
-  assert.equal(v.replayed, false);
-  assert.match(r.warnings.join('\n'), /not deterministic/);
+test('opt-in captureGlobals makes bare Date.now/Math.random/setTimeout deterministic and restores them', async () => {
+  const origNow = Date.now;
+  const origRandom = Math.random;
+  const origTimeout = globalThis.setTimeout;
+  const seen = [];
+
+  const res = await verify('captured globals', async () => {
+    seen.push({ now: Date.now(), r: Math.random() });
+  }, { captureGlobals: true, coverage: false });
+
+  assert.equal(res.verdict, 'pass');
+  assert.equal(Date.now, origNow);
+  assert.equal(Math.random, origRandom);
+  assert.equal(globalThis.setTimeout, origTimeout);
+  assert.equal(seen[0].now, 1_700_000_000_000);
 });
 
-test('baseline gate: a label the search misses is not "lost" if its baseline witness still reaches it', async () => {
-  const fixed = line({ invariants: {} });
-  const base = await recordBaseline(fixed, { strategy: 'bfs' });
-  assert.ok('ten:30' in base.labels);
-  // Same code, but a search too small to reach x = 30: the old witness proves it is still reachable.
-  const same = await checkBaseline(fixed, base, { maxSteps: 20 });
-  assert.equal(same.diff.verdict, 'pass');
-  assert.ok(same.diff.recovered.some((x) => x.label === 'ten:30'));
-  // Now really cap the line at 25: x = 30 is gone, and the diagnosis says which step stopped working.
-  const capped = line({ invariants: {}, affordances: (s) => [...(s.x < 25 ? ['+1'] : []), ...(s.x < 24 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])] });
-  const { diff } = await checkBaseline(capped, base);
-  assert.equal(diff.verdict, 'fail');
-  const lost = diff.lost.find((x) => x.label === 'ten:30');
-  assert.equal(lost.diagnosis.reason, 'action-not-offered');
-  assert.deepEqual(diff.lost.map((x) => x.label), ['ten:30']);
-  // A newly violated invariant fails the gate; newly reachable labels only do with failOn 'new'.
-  const broken = line();
-  const r2 = await checkBaseline(broken, base);
-  assert.deepEqual(r2.diff.regressed.map((x) => [x.id, x.length]), [['not-13', 7]]);
-  assert.equal(r2.diff.verdict, 'fail');
+test('double-replay determinism check catches hidden external state honestly', async () => {
+  let externalCounter = 0;
+  const res = await verify('hidden counter leak', async (sim) => {
+    const db = sim.store({ x: 0 });
+    await sim.concurrent({
+      a: async () => { const v = await db.get('x'); externalCounter++; await db.set('x', v + externalCounter); },
+      b: async () => { const v = await db.get('x'); await db.set('x', v + 1); },
+    });
+    assert.ok(db.peek('x') <= 2, 'unexpected value');
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'incomplete');
+  assert.equal(res.failure.reproducible, false);
+  assert.match(res.text, /non-deterministic/i);
 });
 
-test('baseline gate: newly reachable labels are reported, and fail only with failOn new', async () => {
-  const base = await recordBaseline(line({ invariants: {} }));
-  const wider = line({ invariants: {}, affordances: (s) => [...(s.x < 40 ? ['+1'] : []), ...(s.x < 39 ? ['+2'] : []), ...(s.x > 0 ? ['-1'] : [])] });
-  const { diff } = await checkBaseline(wider, base);
-  assert.ok(diff.added.some((x) => x.label === 'ten:40' && x.witness.length === 20));
-  assert.equal(diff.verdict, 'pass');
-  assert.equal((await checkBaseline(wider, base, { failOn: ['new'] })).diff.verdict, 'fail');
+test('unified op identity: reordered Promise.all requests preserve semantic replay & long choice options do not collide', async () => {
+  const makeBatch = (ids) => async (sim) => {
+    const load = sim.fn(async (id) => id, { name: 'load', key: (id) => id });
+    const order = [];
+    await sim.concurrent({
+      batch: async () => Promise.all(ids.map(async (id) => { order.push(await load(id)); })),
+    });
+    sim.outcome(order.join(''));
+    if (order[order.length - 1] === 'A') throw new Error('stale A overwrote B');
+  };
+
+  const fail = await verify('batched load', makeBatch(['A', 'B']), { coverage: false });
+  assert.equal(fail.verdict, 'fail');
+
+  // Reordering creation order ['A','B'] -> ['B','A'] must STILL reproduce the exact bug via resource identity!
+  const reordered = await verify('batched load', makeBatch(['B', 'A']), { replay: fail.failure.schedule, coverage: false });
+  assert.equal(reordered.verdict, 'fail');
+  assert.match(reordered.failure.error.message, /stale A overwrote B/);
+
+  // Long sim.choice strings differing only at the end must NOT collide under truncation
+  const urls = [
+    'https://some-long-domain.example.test/api/v1/organizations/first',
+    'https://some-long-domain.example.test/api/v1/organizations/second',
+  ];
+  const urlCheck = async (sim) => sim.outcome(sim.choice('url', urls));
+  const explored = await verify('long urls', urlCheck, { coverage: false });
+  const rep = await verify('long urls', urlCheck, { replay: explored.outcomes[urls[1]], coverage: false });
+  assert.equal(rep.verdict, 'pass');
+  assert.deepEqual(Object.keys(rep.outcomes), [urls[1]]);
 });
 
-test('state and time budgets stop the search and say so', async () => {
-  const byStates = await run(line(), { maxStates: 5 });
-  assert.equal(byStates.stats.states, 5);
-  assert.equal(byStates.stats.stoppedBy, 'states');
-  assert.equal(byStates.stats.exhaustive, false);
-  const byTime = await run(line(), { maxSeconds: 0 });
-  assert.equal(byTime.stats.stoppedBy, 'time');
-  assert.match(byTime.warnings.join('\n'), /not reproducible/);
+test('completeness: repeated unsettled call, direct replay unsettled call, and mixed controlled/uncontrolled concurrent blocks all return INCOMPLETE', async () => {
+  // 1st call settles, 2nd call with identical args never settles -> per-call key catches it!
+  const dupUnsettled = async (sim) => {
+    let i = 0;
+    const get = sim.fn(async (id) => (++i === 1 ? id : new Promise(() => {})), { name: 'fetch' });
+    await get('page');
+    void get('page');
+  };
+  assert.equal((await verify('dup unsettled', dupUnsettled, { coverage: false })).verdict, 'incomplete');
+  assert.equal((await verify('dup unsettled', dupUnsettled, { replay: { steps: [] }, coverage: false })).verdict, 'incomplete');
+
+  // Controlled setup block MUST NOT mask an uncontrolled sim.concurrent block later!
+  const mixedBlocks = async (sim) => {
+    let n = 0;
+    await sim.concurrent({
+      a: async () => { await sim.clock.sleep(1); },
+      b: async () => { await sim.clock.sleep(2); },
+    });
+    await sim.concurrent({
+      a: async () => { const x = n; await Promise.resolve(); n = x + 1; },
+      b: async () => { const x = n; await Promise.resolve(); n = x + 1; },
+    });
+    sim.outcome(`count=${n}`);
+  };
+  const rMixed = await verify('mixed concurrent', mixedBlocks, { coverage: false });
+  assert.equal(rMixed.verdict, 'incomplete');
+  assert.match(rMixed.text, /0 controlled async boundaries/);
+
+  // Non-deterministic failure that changes error messages on replay preserves original error and returns incomplete
+  let n = 0;
+  const unstable = await verify('changing error', async () => {
+    throw new Error(n++ === 0 ? 'lost update' : 'cache already warm');
+  }, { coverage: false });
+  assert.equal(unstable.verdict, 'incomplete');
+  assert.equal(unstable.failure.reproducible, false);
+  assert.equal(unstable.failure.error.message, 'lost update');
 });
 
-test('crashes in step() are findings with a witness, not tool errors', async () => {
-  const t = line({ invariants: {}, step: (s, a) => { if (s.x === 4 && a === '+2') throw new Error('boom'); return { x: s.x + Number(a) }; } });
-  const r = await run(t, { strategy: 'bfs' });
-  const v = r.violations.find((x) => x.id === 'no-crash');
-  assert.deepEqual(v.trace, ['+2', '+2', '+2']);
-  assert.match(v.message, /boom/);
-  assert.equal(v.replayed, true);
+test('diagnoseFailure distinguishes sim.fetch bodies and replay preserves captureGlobals + rejects early crash / error mismatch', async () => {
+  const timed = await verify('fetch different bodies', async (sim) => {
+    const req = sim.fetch(async () => true, { faults: ['timeout'] });
+    await sim.concurrent({
+      checkout: async () => {
+        try {
+          await req('/charge', { method: 'POST', body: 'first' });
+        } catch {
+          await req('/charge', { method: 'POST', body: 'second' });
+          throw new Error('duplicate');
+        }
+      },
+    });
+  }, { coverage: false });
+  assert.equal(timed.verdict, 'fail');
+  assert.match(timed.text, /different arguments/);
+
+  // captureGlobals is persisted in schedule & replayToken
+  const capFn = async (sim) => {
+    const t = Date.now();
+    const pick = sim.choice('branch', ['a', 'b']);
+    if (pick === 'b' && t === 1_700_000_000_000) throw new Error('virtual clock caught');
+  };
+  const capFail = await verify('cap globals', capFn, { captureGlobals: true, coverage: false });
+  assert.equal(capFail.verdict, 'fail');
+  assert.equal(capFail.failure.schedule.captureGlobals, true);
+  // Replaying without passing captureGlobals explicitly must inherit it from the saved token!
+  const capReplay = await verify('cap globals', capFn, { replay: capFail.replayToken, coverage: false });
+  assert.equal(capReplay.verdict, 'fail');
+  assert.match(capReplay.failure.error.message, /virtual clock caught/);
+
+  // Early crash before recorded steps -> ReplayDivergedError (incomplete), NOT reproduced
+  const earlyCrash = await verify('cap globals', async () => { throw new Error('fixture missing'); }, { replay: capFail.replayToken, coverage: false });
+  assert.equal(earlyCrash.verdict, 'incomplete');
+  assert.equal(earlyCrash.diverged, true);
+
+  // Different error on a 0-step schedule -> errorMismatch marks verdict incomplete and reproducible false
+  const zeroStepFail = await verify('zero step', async () => { throw new Error('original error'); }, { coverage: false });
+  const mismatch = await verify('zero step', async () => { throw new Error('other error'); }, { replay: zeroStepFail.replayToken, coverage: false });
+  assert.equal(mismatch.verdict, 'incomplete');
+  assert.equal(mismatch.failure.reproducible, false);
+  assert.deepEqual(mismatch.errorMismatch, { expected: 'original error', actual: 'other error' });
 });
 
-test('adapter: a process that writes non-JSON is a measurement error, not a pass', async () => {
-  await assert.rejects(adapterDriver([process.execPath, '-e', 'process.stdin.once("data", () => console.log("hello there"))']), /not JSON/);
+test('unhandled background promise rejection fails cleanly, Request objects & primitive types keep distinct identities, per-branch unsettled calls and task-scoped choices are enforced', async () => {
+  // 1. Unhandled rejection from background void save() must fail the run (never PASS!)
+  const bgFail = await verify('background save', async (sim) => {
+    const save = sim.fn(async () => { throw new Error('save failed'); }, { name: 'save' });
+    const refresh = sim.fn(async () => 'fresh', { name: 'refresh' });
+    void save();
+    await refresh();
+    sim.outcome('finished');
+  }, { coverage: false });
+  assert.equal(bgFail.verdict, 'fail');
+  assert.match(bgFail.failure.error.message, /save failed/);
+
+  // 2. Standard Request objects without explicit key preserve distinct identities across reorder
+  const makeReqBatch = (urls) => async (sim) => {
+    const get = sim.fetch(async (req) => new URL(req.url).pathname.slice(1));
+    const order = [];
+    await sim.concurrent({
+      batch: async () => Promise.all(urls.map(async (u) => { order.push(await get(new Request(u))); })),
+    });
+    if (order[order.length - 1] === 'personal') throw new Error('stale personal overwrote global');
+  };
+  const reqFail = await verify('request batch', makeReqBatch(['https://ex.test/personal', 'https://ex.test/global']), { coverage: false });
+  assert.equal(reqFail.verdict, 'fail');
+  const reqReordered = await verify('request batch', makeReqBatch(['https://ex.test/global', 'https://ex.test/personal']), { replay: reqFail.failure.schedule, coverage: false });
+  assert.equal(reqReordered.verdict, 'fail');
+  assert.match(reqReordered.failure.error.message, /stale personal overwrote global/);
+
+  // 3. Primitive types 123 vs "123" do not collide in sim.choice
+  const primCheck = async (sim) => sim.outcome(typeof sim.choice('id', [123, '123']));
+  const primRes = await verify('prim types', primCheck, { coverage: false });
+  const primReplay = await verify('prim types', primCheck, { replay: primRes.outcomes.string, coverage: false });
+  assert.deepEqual(Object.keys(primReplay.outcomes), ['string']);
+
+  // 4. One settled branch must NOT hide an unsettled call on another branch
+  const branchUnsettled = async (sim) => {
+    const skip = sim.choice('cancelled', [false, true]);
+    const save = sim.fn(async (id) => (skip ? new Promise(() => {}) : id), { name: 'flush' });
+    if (skip) void save('doc');
+    else await save('doc');
+    sim.outcome(skip ? 'cancelled' : 'saved');
+  };
+  const buRes = await verify('branch unsettled', branchUnsettled, { coverage: false });
+  assert.equal(buRes.verdict, 'incomplete');
+  const buReplay = await verify('branch unsettled', branchUnsettled, { replay: buRes.outcomes.cancelled, coverage: false });
+  assert.equal(buReplay.verdict, 'incomplete');
+
+  // 5. Reordering tasks must NOT silently transfer a choice/fault from Task A to Task B
+  const makeTaskChoice = (reverse) => async (sim) => {
+    const flags = {};
+    const names = reverse ? ['B', 'A'] : ['A', 'B'];
+    const tasks = Object.fromEntries(names.map((name) => [name, async () => {
+      flags[name] = sim.choice('timeout', [false, true]);
+      await sim.clock.sleep(name === 'A' ? 1 : 2);
+    }]));
+    await sim.concurrent(tasks);
+    sim.outcome(`A=${flags.A} B=${flags.B}`);
+  };
+  const tcRes = await verify('task choice', makeTaskChoice(false), { coverage: false });
+  const tcReversed = await verify('task choice', makeTaskChoice(true), { replay: tcRes.outcomes['A=true B=false'], coverage: false });
+  assert.equal(tcReversed.verdict, 'incomplete');
+  assert.equal(tcReversed.diverged, true);
 });
 
-const cli = (args, cwd) => spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: 'utf8' });
+test('sim.store helpers (has, keys, delete) and sim.fetch with error fault work cleanly', async () => {
+  const res = await verify('store + fetch', async (sim) => {
+    const db = sim.store({ a: 1 });
+    const fetchApi = sim.fetch(async (url) => ({ status: 200, url }), { faults: ['error'] });
 
-test('CLI exit codes: 0 pass, 1 violation, 2 usage, 3 could not measure', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'reachgate-'));
-  const src = (inv) => `export default { name: 'c', initial: () => ({ n: 0 }), affordances: (s) => s.n < 3 ? ['inc'] : [], step: (s) => ({ n: s.n + 1 }), invariants: { small: (s) => ${inv} } };\n`;
-  writeFileSync(join(dir, 'ok.mjs'), src('s.n <= 3'));
-  writeFileSync(join(dir, 'bad.mjs'), src('s.n < 3'));
-  writeFileSync(join(dir, 'boom.mjs'), "export default { initial() { throw new Error('no db'); }, affordances: () => [], step: (s) => s };\n");
-  assert.equal(cli(['explore', 'ok.mjs', '--quiet'], dir).status, 0);
-  const bad = cli(['explore', 'bad.mjs', '--quiet'], dir);
-  assert.equal(bad.status, 1);
-  assert.match(bad.stdout, /witness \(3 steps, shortest\): inc → inc → inc/);
-  const report = JSON.parse(readFileSync(join(dir, '.reachgate', 'report.json'), 'utf8'));
-  assert.equal(report.exitCode, 1);
-  assert.equal(cli(['replay', 'bad.mjs', report.violations[0].witnessFile], dir).status, 0);
-  assert.equal(cli(['replay', 'ok.mjs', report.violations[0].witnessFile], dir).status, 1); // replays, but no longer violates
-  assert.equal(cli(['explore', 'ok.mjs', '--quiet'], dir).status, 0);
-  assert.deepEqual(readdirSync(join(dir, '.reachgate', 'witnesses')), ['previous']); // a fixed violation leaves no open witness
-  assert.equal(cli(['replay', 'ok.mjs', join('.reachgate', 'witnesses', 'previous', 'small.json')], dir).status, 1); // ...but the old one confirms the fix
-  assert.equal(cli(['explore', 'missing.mjs'], dir).status, 2);
-  assert.equal(cli(['explore', 'ok.mjs', '--max-steps', 'lots'], dir).status, 2);
-  assert.equal(cli(['check', 'ok.mjs'], dir).status, 2); // no baseline yet
-  assert.equal(cli(['explore', 'boom.mjs'], dir).status, 3);
-  writeFileSync(join(dir, 'flaky.mjs'), "let calls = 0; // hidden state outside the target's state\nexport default { initial: () => ({ n: 0 }), affordances: (s) => (s.n < 3 ? ['inc'] : []), step: (s) => ({ n: s.n + 1 }), invariants: { small: (s) => s.n < 3 || ++calls > 1 } };\n");
-  const flaky = cli(['explore', 'flaky.mjs', '--quiet'], dir);
-  assert.equal(flaky.status, 3); // a violation it can't reproduce is not reported as a FAIL or a PASS
-  assert.match(flaky.stdout, /^COULD NOT MEASURE/);
-  const partial = cli(['explore', 'ok.mjs', '--max-steps', '1', '--require-exhaustive', '--quiet'], dir);
-  assert.equal(partial.status, 3); // partial search: not a pass
-  assert.match(partial.stdout, /^INCOMPLETE/); // and the verdict line an agent quotes doesn't say PASS
-  assert.equal(cli(['explore', 'ok.mjs', '--require-exhaustive', '--quiet'], dir).status, 0);
-  // the gate: baseline on ok, then check bad
-  assert.equal(cli(['baseline', 'ok.mjs', '--quiet'], dir).status, 0);
-  assert.equal(cli(['check', 'ok.mjs', '--quiet'], dir).status, 0);
-  const gate = cli(['check', 'bad.mjs', '--quiet'], dir);
-  assert.equal(gate.status, 1);
-  assert.match(gate.stdout, /Newly violated invariants \(1\)/);
+    await sim.concurrent({
+      writer: async () => {
+        if (await db.has('a')) {
+          const ks = await db.keys();
+          assert.ok(ks.includes('a'));
+          await db.delete('a');
+        }
+      },
+      caller: async () => {
+        try {
+          const r = await fetchApi('/items', { method: 'POST' });
+          sim.outcome(`http:${r.status}`);
+        } catch {
+          sim.outcome('http:error');
+        }
+      },
+    });
+  }, { coverage: false });
+
+  assert.equal(res.verdict, 'pass');
+  assert.deepEqual(Object.keys(res.outcomes).sort(), ['http:200', 'http:error']);
+});
+
+test('assertVerified and createVerifyTest (Vitest adapter) surface clean errors on failure', async () => {
+  await assert.rejects(
+    () => assertVerified('always fails', () => { throw new Error('boom'); }, { coverage: false }),
+    (err) => err.name === 'ReachgateFailureError' && /boom/.test(err.message),
+  );
+
+  const registered = [];
+  const fakeVitest = (name, fn) => registered.push({ name, fn });
+  const vTest = createVerifyTest(fakeVitest);
+  vTest('vitest check', async (sim) => { sim.outcome('ok'); }, { coverage: false });
+  assert.equal(registered.length, 1);
+  await registered[0].fn();
+});
+
+test('exportTest never fake-passes: standalone scaffold fails until wired, replay test fails on bug and passes on fix', async () => {
+  const res = await verify('double withdraw race', async (sim) => {
+    const db = sim.store({ balance: 100 });
+    let dispensed = 0;
+    await sim.concurrent({
+      withdraw1: async () => {
+        const b = await db.get('balance');
+        if (b >= 80) { dispensed += 80; await db.set('balance', b - 80); }
+      },
+      withdraw2: async () => {
+        const b = await db.get('balance');
+        if (b >= 80) { dispensed += 80; await db.set('balance', b - 80); }
+      },
+      unrelated: async () => { await db.get('balance'); },
+    });
+    assert.ok(dispensed <= 100, `Overdraft! dispensed $${dispensed}`);
+  }, { coverage: false, shrinkTasks: true });
+
+  assert.equal(res.verdict, 'fail');
+  assert.ok(res.failure.schedule.excludedTasks.includes('unrelated'));
+
+  const standaloneCode = exportTest('double withdraw race', res, { format: 'node', mode: 'standalone' });
+  const vitestCode = exportTest('double withdraw race', res, { format: 'vitest', mode: 'standalone' });
+  assert.ok(!standaloneCode.includes('reachgate/'));
+  assert.match(standaloneCode, /assert\.fail/);
+  assert.match(vitestCode, /expect\.fail/);
+
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-export-'));
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_TEST_CONTEXT;
+  try {
+    // 1. Standalone unwired scaffold MUST fail (never fake-pass green on broken code!)
+    const scaffoldFile = join(dir, 'scaffold.test.mjs');
+    writeFileSync(scaffoldFile, standaloneCode);
+    const runScaffold = spawnSync(process.execPath, ['--test', scaffoldFile], { encoding: 'utf8', env: cleanEnv });
+    assert.notEqual(runScaffold.status, 0, `unwired standalone scaffold must NOT pass:\n${runScaffold.stdout}\n${runScaffold.stderr}`);
+
+    // 2. Executable replay test MUST fail against buggy check!
+    const srcIndex = new URL('../src/index.mjs', import.meta.url).pathname;
+    const buggyCheckPath = new URL('../examples/checkout-race/checks.mjs', import.meta.url).pathname;
+    const buggyRes = await verify('checkout', (await loadChecks(buggyCheckPath))[0].fn, { maxPreemptions: 2, captureGlobals: true, coverage: false });
+    const replayTestCode = exportTest(buggyRes.name, buggyRes, {
+      format: 'node',
+      mode: 'replay',
+      source: buggyCheckPath,
+      reachgateImport: srcIndex,
+    });
+    const replayFile = join(dir, 'replay.test.mjs');
+    writeFileSync(replayFile, replayTestCode);
+    const runBuggy = spawnSync(process.execPath, ['--test', replayFile], { encoding: 'utf8', env: cleanEnv });
+    assert.notEqual(runBuggy.status, 0, 'replay test must FAIL against the buggy implementation');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const html = renderTraceHtml([res], { title: 'Test Trace' });
+  assert.match(html, /<!DOCTYPE html>/);
+  assert.match(html, /double withdraw race/);
+  assert.ok(!html.includes('https://'), 'trace.html must be self-contained with zero CDN links');
+});
+
+test('native TypeScript check file loads cleanly on Node 22.6+', async (t) => {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 18)) {
+    t.skip(`Node ${process.version} does not have unflagged native .ts execution`);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-ts-'));
+  try {
+    const file = join(dir, 'sample.checks.ts');
+    writeFileSync(
+      file,
+      `export default async function tsCheck(sim: { choice: <T>(l: string, opts: T[]) => T; outcome: (s: string) => void }) {\n  const x: string = sim.choice('x', ['a', 'b']);\n  sim.outcome(x);\n}\n`,
+    );
+    const checks = await loadChecks(file, dir);
+    assert.equal(checks.length, 1);
+    const res = await verify(checks[0].name, checks[0].fn, { coverage: false });
+    assert.equal(res.verdict, 'pass');
+    assert.deepEqual(Object.keys(res.outcomes).sort(), ['a', 'b']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
