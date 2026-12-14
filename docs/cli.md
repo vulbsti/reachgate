@@ -6,6 +6,10 @@ reachgate <command> [options]
 
 ## Commands
 
+### `reachgate setup`
+
+One-time integration for an existing repository: detects `vitest` vs `node:test` (and TypeScript), installs `SKILL.md` and `PATTERNS.md` into `.claude/skills/reachgate/` (if `.claude/` exists) or `.agents/skills/reachgate/`, and idempotently adds a short `reachgate` section to `AGENTS.md` / `CLAUDE.md`. Does not create toy sample check files.
+
 ### `reachgate run [file]`
 
 Runs every check exported by `[file]` (or `checks` in `reachgate.config.json`). Supports `.mjs`, `.js`, `.cjs`, and `.ts`/`.mts` (Node 22.6+). Append `#exportName` to run a specific named export (`examples/checkout-race/checks.mjs#fixed`).
@@ -25,6 +29,8 @@ Checks two things:
 2. **Sequence → observation equivalence:** Compares `sim.observe()` values at identical ordered event sequences, catching subtle behavioral regressions even when no bug-specific assertion was written.
 
 Writes `.reachgate/diff.json` and `.reachgate/diff.md`.
+
+> **Interpreting exit `1` in `diff`:** Exit `1` means observable behavior changed compared to `<git-ref>`. On a refactor where behavior shouldn't change, that is a regression. On a bug fix or new feature where behavior *should* change (e.g. an old buggy state is no longer reachable), review each reported difference to confirm it is intentional rather than reverting your fix to force exit `0`.
 
 ### `reachgate replay [file] <token|replay.json>`
 

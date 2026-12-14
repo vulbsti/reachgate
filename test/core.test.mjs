@@ -421,21 +421,104 @@ test('unhandled background promise rejection fails cleanly, Request objects & pr
   const buReplay = await verify('branch unsettled', branchUnsettled, { replay: buRes.outcomes.cancelled, coverage: false });
   assert.equal(buReplay.verdict, 'incomplete');
 
-  // 5. Reordering tasks must NOT silently transfer a choice/fault from Task A to Task B
-  const makeTaskChoice = (reverse) => async (sim) => {
+  // 5. Reordering tasks must NOT silently transfer a choice/fault from Task A to Task B:
+  //    with task:start scheduling, replaying with reversed registration ['B','A'] preserves A=true B=false;
+  //    renaming Task A -> Task C diverges cleanly!
+  const makeTaskChoice = (names) => async (sim) => {
     const flags = {};
-    const names = reverse ? ['B', 'A'] : ['A', 'B'];
     const tasks = Object.fromEntries(names.map((name) => [name, async () => {
       flags[name] = sim.choice('timeout', [false, true]);
       await sim.clock.sleep(name === 'A' ? 1 : 2);
     }]));
     await sim.concurrent(tasks);
-    sim.outcome(`A=${flags.A} B=${flags.B}`);
+    sim.outcome(names.map((n) => `${n}=${flags[n]}`).sort().join(' '));
   };
-  const tcRes = await verify('task choice', makeTaskChoice(false), { coverage: false });
-  const tcReversed = await verify('task choice', makeTaskChoice(true), { replay: tcRes.outcomes['A=true B=false'], coverage: false });
-  assert.equal(tcReversed.verdict, 'incomplete');
-  assert.equal(tcReversed.diverged, true);
+  const tcRes = await verify('task choice', makeTaskChoice(['A', 'B']), { coverage: false });
+  const tcReversed = await verify('task choice', makeTaskChoice(['B', 'A']), { replay: tcRes.outcomes['A=true B=false'], coverage: false });
+  assert.equal(tcReversed.verdict, 'pass');
+  assert.deepEqual(Object.keys(tcReversed.outcomes), ['A=true B=false']);
+  const tcRenamed = await verify('task choice', makeTaskChoice(['C', 'B']), { replay: tcRes.outcomes['A=true B=false'], coverage: false });
+  assert.equal(tcRenamed.verdict, 'incomplete');
+  assert.equal(tcRenamed.diverged, true);
+});
+
+test('adoption-trial improvements: sync tasks interleave naturally, fire-and-forget drains, sim.stream wraps AsyncIterable, sim.observe canonicalizes objects, and err.reachgate is non-enumerable', async () => {
+  // 1. Synchronous cancel() in sim.concurrent interleaves mid-flight without sleep(0) workarounds!
+  const syncInterleave = await verify('sync cancel interleaves', async (sim) => {
+    let phase = 'idle';
+    let cancelPhase = null;
+    const upload = sim.fn(async () => { phase = 'persisted'; return 'ok'; }, { name: 'upload' });
+    await sim.concurrent({
+      worker: async () => { phase = 'sending'; await upload(); phase = 'done'; },
+      cancel: () => { cancelPhase = phase; },
+    });
+    sim.outcome(`cancel@${cancelPhase}`);
+  }, { coverage: false });
+  assert.equal(syncInterleave.verdict, 'pass');
+  assert.ok(syncInterleave.schedulesRun >= 3);
+  assert.ok('cancel@idle' in syncInterleave.outcomes);
+  assert.ok('cancel@sending' in syncInterleave.outcomes);
+  assert.ok('cancel@persisted' in syncInterleave.outcomes);
+  assert.ok('cancel@done' in syncInterleave.outcomes);
+
+  // 2. Fire-and-forget void save() drains cleanly under sim.concurrent so stale writes are caught!
+  const ffStale = await verify('fire and forget stale write', async (sim) => {
+    let server = 'init';
+    const save = sim.fn(async (val) => { server = val; }, { name: 'save' });
+    const edit = (val) => { void save(val); }; // returns void, not a Promise!
+    await sim.concurrent({
+      e1: () => edit('v1'),
+      e2: () => edit('v2'),
+    });
+    sim.outcome(server);
+  }, { coverage: false });
+  assert.equal(ffStale.verdict, 'pass');
+  assert.deepEqual(Object.keys(ffStale.outcomes).sort(), ['v1', 'v2']);
+
+  // 3. sim.stream() wraps an AsyncIterable with per-chunk controlled boundaries and distinct keys
+  const streamRes = await verify('ai stream stop', async (sim) => {
+    async function* makeRaw() {
+      yield 'Hello';
+      yield ' world';
+      yield '!';
+    }
+    let stopped = false;
+    let text = '';
+    const stream = sim.stream(makeRaw(), { name: 'ai' });
+    await sim.concurrent({
+      reader: async () => {
+        for await (const chunk of stream) {
+          if (stopped) break;
+          text += chunk;
+        }
+      },
+      stop: () => { stopped = true; },
+    });
+    sim.outcome(`text:${text}`);
+  }, { coverage: false });
+  assert.equal(streamRes.verdict, 'pass');
+  assert.ok('text:' in streamRes.outcomes);
+  assert.ok('text:Hello' in streamRes.outcomes);
+  assert.ok('text:Hello world!' in streamRes.outcomes);
+
+  // 4. sim.observe() canonicalizes plain objects instead of collapsing to "[object Object]"
+  const objObs = await verify('object observe', async (sim) => {
+    const tab = sim.choice('tab', ['mine', 'global']);
+    sim.observe({ tab, items: [tab] });
+  }, { coverage: false });
+  assert.equal(objObs.verdict, 'pass');
+  assert.equal(Object.keys(objObs.outcomes).length, 2);
+  assert.ok(!('[object Object]' in objObs.outcomes));
+
+  // 5. err.reachgate is accessible programmatically but non-enumerable (keeps node:test output clean)
+  await assert.rejects(
+    () => assertVerified('non-enum', () => { throw new Error('boom'); }, { coverage: false }),
+    (err) => {
+      assert.equal(err.reachgate?.verdict, 'fail');
+      assert.equal(Object.keys(err).includes('reachgate'), false);
+      return true;
+    },
+  );
 });
 
 test('sim.store helpers (has, keys, delete) and sim.fetch with error fault work cleanly', async () => {

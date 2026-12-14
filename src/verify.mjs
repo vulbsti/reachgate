@@ -87,7 +87,7 @@ export async function assertVerified(name, fn, options = {}) {
   if (res.verdict !== 'pass') {
     const err = new Error('\n' + res.text);
     err.name = res.verdict === 'incomplete' ? 'ReachgateIncompleteError' : 'ReachgateFailureError';
-    err.reachgate = res;
+    Object.defineProperty(err, 'reachgate', { value: res, enumerable: false, configurable: true });
     throw err;
   }
   return res;

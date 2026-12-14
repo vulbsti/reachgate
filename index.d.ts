@@ -42,9 +42,10 @@ export interface SimHandle {
   uuid(): string;
   fn<F extends (...args: any[]) => any>(func: F, opts?: WrapFunctionOptions): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
   fetch<F extends (...args: any[]) => any>(handler: F, opts?: Omit<WrapFunctionOptions, 'formatArgs'>): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
+  stream<T>(iterable: AsyncIterable<T>, opts?: { name?: string; faults?: FaultKind[]; twoPhase?: boolean }): AsyncIterable<T>;
   choice<T>(label: string, options: readonly T[]): T;
-  observe(label: string): string;
-  outcome(label: string): void;
+  observe(label: unknown): string;
+  outcome(label: unknown): void;
   expectOutcome<T>(actual: T, allowed: readonly T[]): void;
   store<T extends Record<string, any> = Record<string, any>>(initial?: T, opts?: { name?: string }): SimStore<T>;
   service<T extends Record<string, any>>(impl: T, opts?: WrapServiceOptions): T;
