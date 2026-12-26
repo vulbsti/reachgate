@@ -2,15 +2,16 @@
 
 ## Release checks
 
-- Run `npm test` and `npm run lint`. On 2026-12-26 all 43 tests passed on Node 22.23.2 and 26.9.0. Node 20.20.2 passed 42 with the expected native TypeScript skip.
+- Run `npm test` and `npm run lint`. On 2026-12-27 all 45 tests passed on Node 22.23.2 and 26.9.0. Node 20.20.2 passed 44 with the expected native TypeScript skip.
 - Run `npm run bench` for the [nine CLI cases](docs/benchmarks.md). These timings describe small examples.
-- [Agent trials](docs/evaluation/results.md) measure application behavior and effort separately. The evaluation projects have their own dependencies and are outside this suite.
+- [Agent trials](docs/evaluation/results.md) measure application behavior and effort separately. The [follow-up study](docs/evaluation/discovery.md) checks discovery and whether retained tests catch regressions. The evaluation projects have their own dependencies and are outside this suite.
 
 ## Claims → Evidence
 
 | Claim | Evidence |
 | --- | --- |
-| Setup respects the project runner, and ordered autosave checks catch both lost writes and disabled saving | [Workflow tests](test/workflow.test.mjs), [CLI setup test](test/cli.test.mjs) |
+| Setup leaves dependencies alone. Its examples catch late version assignment, lost writes, missed cancellation and disabled delivery | [Workflow tests](test/workflow.test.mjs), [CLI setup test](test/cli.test.mjs) |
+| Explicit inputs, changes to execution order and injected faults count only when tried | [Search and replay](test/core.test.mjs), [report](test/behavior-report.test.mjs), [CLI JSON](test/cli.test.mjs) |
 | Behavior reports use fresh records and expose observed skips, failures, retries, replays, explicit gaps and incomplete runs | [Report tests](test/behavior-report.test.mjs) |
 | A boolean, number, null or object cannot meet an expectation for its text representation | [Outcome and diff regressions](test/diff.test.mjs) |
 | Exact bounded exploration with zero unsafe pruning | `test/core.test.mjs`: *exact exploration checks all 4 of 4 independent sim.choice combinations* |

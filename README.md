@@ -1,29 +1,36 @@
 # reachgate
 
-**Check what happens when asynchronous work finishes in the wrong order in JavaScript and TypeScript.**
+**Help a coding agent find bugs caused by overlapping work in JavaScript and TypeScript.**
 
-We asked a coding agent to add a retry countdown to an existing upload client. It found that a file could still be sent after Cancel finished. Cancelling and immediately resuming could send the file twice. We reproduced both on the original client with a real file and a local HTTP server. [Run the example](docs/evaluation/README.md#reproduce-the-upload-bug).
+Ask for a pause button on a chat queue. The agent might test that messages wait while paused. What if the user sends a document, then immediately asks for a summary? While the file is being read, the question can enter the queue first. The assistant gets a request to summarize a document it hasn't received.
 
-Reachgate runs your code repeatedly with different timings and failures. In [three attempts at the upload task](docs/evaluation/results.md), all three agents with strong written guidance and Reachgate left a test that caught a return of the immediate-resume bug. One of three with the guidance alone did too. A separate agent using setup alone missed it. Reachgate took more effort overall. If a short ordinary test covers the risk, keep it.
+We [reproduced this in the AI SDK](docs/evaluation/discovery.md). The first three solutions passed their chat tests and still reversed the messages. After we updated the instructions, two fresh agents found the issue on the same task. Both kept an ordinary regression test.
 
-The agent or developer has to identify what should happen, wrap the relevant boundary and assert the consequence. Reachgate explores the timings and faults you expose. It cannot infer the product rule or verify a live service from a mock.
+## Try it on your next feature
 
-The package has zero runtime dependencies and runs on Node.js 20+. It works inside existing tests and as a standalone CLI.
+Run this once from the project root with Node.js 20+ and npm.
 
-## Install in an existing project
+```bash
+npx github:vulbsti/reachgate setup
+```
+
+Setup copies the [agent instructions](skills/reachgate/SKILL.md) and [ten patterns](skills/reachgate/PATTERNS.md) into the project and updates a managed section in `AGENTS.md` or `CLAUDE.md`. Your dependencies stay unchanged. Start a fresh coding session so your agent sees the instructions.
+
+Ask for the feature in your own words, for example *“Add autosave to the editor.”* Look for a concrete explanation of what could go wrong, a named test in your usual suite, and what remains uncertain. The instructions ask the agent to check the result independently, including what happens on the next ordinary action. A short ordinary test is often enough.
+
+## When several timings matter
+
+If an action can happen at several points, [let the scheduler choose when it happens](skills/reachgate/PATTERNS.md#let-stop-move-between-waits). Install the library in the package that runs the tests.
 
 ```bash
 npm install -D github:vulbsti/reachgate
-npx reachgate setup
 ```
 
-Setup installs the [agent instructions](skills/reachgate/SKILL.md) and [ten patterns](skills/reachgate/PATTERNS.md), then updates a managed section in `AGENTS.md` or `CLAUDE.md`. It recognizes common Vitest, Jest and `node:test` commands and leaves ambiguous runners open. No sample app or tests are added.
+Reachgate reruns real code with controlled waits and failures. The test author picks the dependencies and checks what the user should see or keep. A mock cannot establish what a live service guarantees. The library has zero runtime dependencies. Rerun `npx reachgate setup` after upgrading to refresh the instructions.
 
-Now ask for the feature in your own words, e.g. *“Add autosave to the editor.”* The instructions ask the agent to work back from the result you keep. Can an earlier edit finish late? After it finishes, does reopening show the right text? Does your next edit still save? Look for a short explanation and a named test in your normal suite.
+In [earlier upload trials](docs/evaluation/results.md), a cancelled transfer could still send the file. Three of three agents with guidance and the library protected immediate resume against regression. One of three with the same guidance alone did too. Reachgate took more effort overall. [Reproduce it locally](docs/evaluation/README.md#reproduce-the-upload-bug).
 
-When an action can happen at several points, the agent can [let Reachgate vary when it happens](skills/reachgate/PATTERNS.md#let-stop-move-between-waits) and check that the test actually reached the important moments. A simple ordinary test is often enough to keep the protection. Rerun `npx reachgate setup` after upgrading to refresh the installed instructions.
-
-## See what your project actually checks
+## See which Reachgate checks ran
 
 ```bash
 npx reachgate report --quiet
@@ -67,8 +74,8 @@ verifyTest('Reopening shows the latest edit even when saves overlap', async sim 
       await Promise.all([first, second]);
     },
   });
-  assert.equal(await editor.reopen(), 'Hello world');
-}, { assumptions: ['Reopening reads persisted text.'] });
+  assert.equal(await editor.reopen(), 'Hello world', 'The latest edit was missing after reopening.');
+}, { assumptions: ['Edits can prepare independently. Reopening reads persisted text.'] });
 ```
 
 For Vitest, use `const verifyTest = createVerifyTest(test)` with `createVerifyTest` imported from `reachgate/vitest`. Keep a separate ordinary save test. The [installed skill](skills/reachgate/SKILL.md) shows both checks.

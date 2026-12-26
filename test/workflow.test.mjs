@@ -90,7 +90,10 @@ test('installed autosave example detects lost order before and during saving', a
     const output = exercise(cwd, mode, mode === 'versioned' ? 0 : 1);
     assert.match(output, /Reopening shows the latest edit/);
     assert.match(output, /A single edit survives/);
-    if (mode === 'stale' || mode === 'late-version') assert.match(output, /# fail 1/);
+    if (mode === 'stale' || mode === 'late-version') {
+      assert.match(output, /# fail 1/);
+      assert.match(output, /The latest edit was missing after reopening/);
+    }
     if (mode === 'disabled') assert.match(output, /# fail 2/);
   }
 });
@@ -108,6 +111,6 @@ test('installed Stop example explores the later wait and requires normal deliver
     }
   `);
   assert.match(exercise(cwd, 'protected', 0), /Stopping a pending notification/);
-  assert.match(exercise(cwd, 'early-only', 1), /Hello Sam/);
+  assert.match(exercise(cwd, 'early-only', 1), /A notification was delivered after Stop/);
   assert.match(exercise(cwd, 'disabled', 1), /never happened: sent/);
 });

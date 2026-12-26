@@ -45,7 +45,11 @@ verifyTest('Stopping a pending notification prevents delivery', async sim => {
       if (phase !== 'sent') controller.abort();
     },
   });
-  assert.deepEqual(sent, stoppedAt === 'sent' ? ['Hello Sam'] : []);
+  if (stoppedAt === 'sent') {
+    assert.deepEqual(sent, ['Hello Sam'], 'An uninterrupted notification should arrive once.');
+  } else {
+    assert.deepEqual(sent, [], 'A notification was delivered after Stop.');
+  }
   sim.expectOutcome(stoppedAt, ['template', 'recipient', 'sent']);
 });
 ```

@@ -9,18 +9,22 @@ description: Investigate user-visible failures when JavaScript or TypeScript wor
 
 Read the changed path and the nearest test. Pick one plausible loss a user would care about. Prefer the standard application path over an unusual adapter. See [PATTERNS.md](PATTERNS.md) for examples.
 
+Before exercising the app, replace the external client with a local fixture that fails on unexpected calls. Scope UI actions to the intended form and accessible control. Never use live providers for these checks.
+
 1. **Find the actual effect.** Where does the app finally write, send or display the result? What would prove it wrong from the receiving side? Use distinct data and read the result independently of the writer's cache.
 2. **Work backwards.** Which inputs must be ready? Where does the code first record the action or reserve its place? Look inside helpers for waits **before** that point and **after** the last guard. A queue can preserve arrival order while losing the user's order.
 3. **Exercise the risky interval.** Compare ordinary use with a slow first action and a quick second one. Use two supported inputs that take different preparation paths. Start the first, hold its preparation or reply, take the next allowed action, then release it. Respect what the UI and dependency permit. For cancellation also try a replacement if allowed.
 4. **Follow through.** Let old work settle. Check both visible and durable results, then take one ordinary next action. Can that carry a stale result forward? Check uninterrupted use too. A fix that silently drops work must fail.
 
-Reproduce suspected harm through real entry points with local fixtures, never live providers. Compare against the starting behavior. Fix the requested path first, reusing the mechanism that decides which work is current. If a second issue requires a different storage or ordering contract, report its evidence and tradeoff separately before adding a queue or changing that contract.
+Reproduce suspected harm through real entry points. Compare against the starting behavior. Reuse the mechanism that decides which work is current. If a second issue requires a different storage or ordering contract, report its evidence and tradeoff separately before adding a queue or changing that contract.
 
-Leave the smallest test that catches the failure in the normal suite. Confirm the named test fails on broken behavior and passes on the fix. Tell the user what could happen, when, which test protects it and what remains unverified. Distinguish one-off experiments from lasting checks.
+Leave the smallest test that catches the failure in the normal suite. Name the user-visible consequence in the assertion message. Confirm the named test fails on broken behavior and passes on the fix. Tell the user what could happen, when, which test protects it and what remains unverified. Distinguish one-off experiments from lasting checks.
 
 ## When several timings are plausible
 
-A small ordinary test can cover a known order. Use Reachgate to vary **when** an action happens. Control the dependency the application actually awaits. Wrapping only the final write cannot interrupt its preparation. Reset fixtures per run. Keep ordered steps in one task. For a moving interruption use separate tasks with a signal from the first real event, as in the [Stop example](PATTERNS.md#let-stop-move-between-waits). `sim.concurrent` can start any task first.
+Setup installs these instructions independently of the library. Use the project's own tests and fixtures. Only use the imports and commands below if the test package has Reachgate installed.
+
+Use Reachgate to vary **when** an action happens. Wrap the dependency the app actually awaits and reset fixtures per run. Keep ordered steps in one task. For a moving interruption use separate tasks with a signal from the first real event, as in the [Stop example](PATTERNS.md#let-stop-move-between-waits). `sim.concurrent` can start any task first.
 
 Example for an editor that prepares text before saving. Each edit returns a promise. Reopening reads stored text. Adapt the fixtures and waits to the real app.
 
@@ -44,13 +48,13 @@ verifyTest('Reopening shows the latest edit even when saves overlap', async sim 
       await Promise.all([first, second]);
     },
   });
-  assert.equal(await editor.reopen(), 'Hello world');
-});
+  assert.equal(await editor.reopen(), 'Hello world', 'The latest edit was missing after reopening.');
+}, { assumptions: ['Edits can prepare independently. Reopening reads persisted text.'] });
 
 test('A single edit survives reopening', async () => {
   const editor = createEditor(createMemoryApi());
   await editor.edit('Good morning');
-  assert.equal(await editor.reopen(), 'Good morning');
+  assert.equal(await editor.reopen(), 'Good morning', 'The only edit was missing after reopening.');
 });
 ```
 

@@ -8,7 +8,9 @@ reachgate <command> [options]
 
 ### `reachgate setup`
 
-Install Reachgate as a dev dependency first. Setup copies the skill and patterns to `.claude/skills/reachgate/` when `.claude/` exists, otherwise to `.agents/skills/reachgate/`. It updates a managed section in existing `AGENTS.md` and `CLAUDE.md` files, creating `AGENTS.md` if neither exists. Rerun after upgrading to refresh the copies. It does not change dependencies, add tests or run the suite.
+Run `npx github:vulbsti/reachgate setup` from the project root to install just the instructions. If the project already has Reachgate, use `npx reachgate setup` to match the installed version. Setup copies the skill and patterns to `.claude/skills/reachgate/` when `.claude/` exists, otherwise to `.agents/skills/reachgate/`. It updates a managed section in existing `AGENTS.md` and `CLAUDE.md` files, creating `AGENTS.md` if neither exists. Rerun to refresh the copies. It does not change dependencies, add tests or run the suite.
+
+Ordinary tests need no Reachgate dependency. For tests that import the scheduler, install it in the package that runs those tests with `npm install -D github:vulbsti/reachgate` or your package manager's equivalent.
 
 Setup looks at the local test script for Vitest, Jest (including react-scripts) or `node --test`. A single recognized dependency is a hint when the script is absent. Unknown or mixed runners require checking the local instructions. Jest must be able to load ESM for `createVerifyTest(test)` from `reachgate/vitest`. An asynchronous test can also call `await assertVerified(...)` from `reachgate`.
 

@@ -54,6 +54,7 @@ export interface SimHandle {
   concurrent(tasks: Record<string, () => Promise<any> | any> | Array<() => Promise<any> | any>): Promise<any[]>;
 }
 
+/** Options for checks that import Reachgate. The setup command only installs agent instructions. */
 export interface VerifyOptions {
   /** Dependency or environment assumptions to show with this check in reachgate report. */
   assumptions?: readonly string[];

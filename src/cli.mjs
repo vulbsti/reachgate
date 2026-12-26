@@ -25,7 +25,7 @@ export const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8
 const HELP = `reachgate ${VERSION}: compiler-style async race & behavioral verifier for JS/TS.
 
 Usage:
-  reachgate setup                               integrate reachgate into an existing repo & coding-agent workflow
+  reachgate setup                               install agent instructions without changing project dependencies
   reachgate report      [-- command ...]        run project tests and summarize observed behavior checks
   reachgate run         [file]                  run async verification checks, write .reachgate/ reports & trace.html
   reachgate diff        --base <ref> [file]     compare behavior between git <ref> and working tree
@@ -407,9 +407,11 @@ function runSetup(cwd, say) {
     '',
     `When a change touches work that can overlap, including background work, read \`${skillRelDir}/SKILL.md\`.`,
     '',
-    '- Trace one important outcome from the user action to the final effect. Check waits inside helpers, including preparation before a queue or guard. Can a quick second action overtake a slow first one?',
+    '- Trace one user action to its final effect. Check waits inside helpers, including preparation before a queue or guard. Can a quick second action overtake a slow first one?',
+    '- Use local fixtures for external clients. Unexpected calls should fail locally.',
     '- Try the action with earlier work pending. Let it finish, then try the next ordinary action. Check what users see and what they keep. Confirm harm independently before fixing it.',
-    `- Reuse existing guards and fixtures. Report problems outside the requested behavior separately. Prefer an ordinary test for a known order. When several timings matter, ${adapter}`,
+    '- Reuse existing guards. Report unrelated issues separately. Prefer an ordinary test for a known order.',
+    `- When several timings matter and Reachgate is installed in the test package, ${adapter}`,
     `- Keep the smallest check that catches the problem. Confirm it runs in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'}. Explain the consequence, test location and remaining limits in plain language.`,
   ].join('\n');
 
