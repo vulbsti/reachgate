@@ -56,6 +56,13 @@ function registerRunRejectionTrap(runId) {
   };
 }
 
+// Preserve ordinary labels while keeping e.g. false, 'false' and 'value:false'
+// distinct across assertions, observed values and expected-outcome accounting.
+export function outcomeKey(value) {
+  if (typeof value !== 'string') return 'value:' + canonicalSafe(value);
+  return /^(?:value|string):/.test(value) ? 'string:' + value : value;
+}
+
 /** Short, readable formatting for values inside failure play-by-plays. */
 export function brief(val) {
   if (val === undefined) return 'undefined';
@@ -438,7 +445,7 @@ export class SimEngine {
        * Used by sequence-to-observation behavioral diffing. Accepts strings or plain objects/arrays.
        */
       observe(label) {
-        const val = typeof label === 'string' ? label : canonicalSafe(label);
+        const val = outcomeKey(label);
         engine.outcomes.add(val);
         engine.observations.set(engine._eventKey(), val);
         return val;
@@ -446,13 +453,13 @@ export class SimEngine {
 
       /** Record that this run reached a meaningful outcome (for anti-vacuity). */
       outcome(label) {
-        engine.outcomes.add(typeof label === 'string' ? label : canonicalSafe(label));
+        engine.outcomes.add(outcomeKey(label));
       },
 
       /** Assert a value is one of `allowed`, AND require every listed outcome to occur in at least one run. */
       expectOutcome(actual, allowed) {
-        const key = typeof actual === 'string' ? actual : canonicalSafe(actual);
-        const allowedKeys = allowed.map((a) => (typeof a === 'string' ? a : canonicalSafe(a)));
+        const key = outcomeKey(actual);
+        const allowedKeys = allowed.map(outcomeKey);
         if (!allowedKeys.includes(key)) {
           throw new Error(`Expected outcome to be one of [${allowed.map((x) => brief(x)).join(', ')}], got ${brief(actual)}`);
         }
