@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { formatVariations } from './report.mjs';
 
 function checkLocation(registration) {
   const caller = {};
@@ -36,7 +37,7 @@ export function registerCheck(name, options, origin) {
       : 'Expected outcome never reached — ' + result.missingOutcomes.join(', '));
     // A runner retry should not erase an earlier failure.
     writeFileSync(completed ? join(dir, randomUUID() + '.json') : file, JSON.stringify({
-      ...pending, schedulesRun, maxPreemptions, maxFaultsPerRun,
+      ...pending, schedulesRun, varied: result.varied, maxPreemptions, maxFaultsPerRun,
       verdict: replayOnly ? 'incomplete' : verdict, problem: problem || undefined,
       reasons: replayOnly ? ['Single replay only. Run the full check.'] : incompleteReasons,
     }));
@@ -80,6 +81,7 @@ export function formatBehaviorReport({ verdict, checks, runnerExitCode }) {
     if (c.source) lines.push(`    ${c.source}`);
     if (c.problem) lines.push('    ' + c.problem);
     if (c.schedulesRun) lines.push(`    Combinations tried ${c.schedulesRun} · task switch limit ${c.maxPreemptions} · fault limit ${c.maxFaultsPerRun}`);
+    if (c.varied) lines.push('    ' + formatVariations(c.varied));
     for (const reason of c.reasons) lines.push('    Incomplete — ' + reason);
     for (const assumption of c.assumptions) lines.push('    Assumes — ' + assumption);
     for (const gap of c.gaps) lines.push('    Unverified — ' + gap);

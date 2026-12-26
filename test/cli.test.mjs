@@ -147,6 +147,7 @@ test('CLI --json isolates stdout from application console.log so output stays va
     assert.equal(r.status, 0, `stderr=${r.stderr}`);
     const parsed = JSON.parse(r.stdout);
     assert.equal(parsed.verdict, 'pass');
+    assert.deepEqual(parsed.results[0].varied, ['choice']);
     assert.match(r.stderr, /NOISY APP LOG/);
 
     // Delayed timer console.log must also NOT corrupt stdout JSON after main() completes

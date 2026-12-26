@@ -407,9 +407,9 @@ function runSetup(cwd, say) {
     '',
     `When a change touches work that can overlap, including background work, read \`${skillRelDir}/SKILL.md\`.`,
     '',
-    '- Trace one important outcome back through the code that produces it. What could be missing or become stale during a wait, even inside a helper?',
-    '- Try the action with earlier work pending. Let it finish, then try the next ordinary action. Check both what users see and what they keep. Confirm harm independently before fixing it.',
-    `- Start with existing guards and fixtures. Prefer a small ordinary test for a known order. When several timings matter, ${adapter}`,
+    '- Trace one important outcome from the user action to the final effect. Check waits inside helpers, including preparation before a queue or guard. Can a quick second action overtake a slow first one?',
+    '- Try the action with earlier work pending. Let it finish, then try the next ordinary action. Check what users see and what they keep. Confirm harm independently before fixing it.',
+    `- Reuse existing guards and fixtures. Report problems outside the requested behavior separately. Prefer an ordinary test for a known order. When several timings matter, ${adapter}`,
     `- Keep the smallest check that catches the problem. Confirm it runs in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'}. Explain the consequence, test location and remaining limits in plain language.`,
   ].join('\n');
 
@@ -464,6 +464,7 @@ function sanitizeResult(r) {
     verdict: r.verdict,
     ok: r.ok,
     schedulesRun: r.schedulesRun,
+    varied: r.varied,
     exhaustive: r.exhaustive,
     stoppedBy: r.stoppedBy,
     incompleteReasons: r.incompleteReasons,

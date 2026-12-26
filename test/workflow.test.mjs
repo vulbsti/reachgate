@@ -57,12 +57,13 @@ function exercise(cwd, mode, expected) {
   return output;
 }
 
-test('installed autosave example accepts versioned writes and rejects stale and disabled saves', async t => {
+test('installed autosave example detects lost order before and during saving', async t => {
   const cwd = await installedExample(t, 'SKILL.md');
   writeFileSync(join(cwd, 'editor.mjs'), `
     export function createMemoryApi() {
       let text = '', newest = 0;
       return {
+        async prepare(text) { return text; },
         async save(next, version) {
           if (process.env.MODE === 'disabled') return;
           if (process.env.MODE === 'stale' || version > newest) {
@@ -75,14 +76,21 @@ test('installed autosave example accepts versioned writes and rejects stale and 
     }
     export function createEditor(api) {
       let version = 0;
-      return { edit(text) { void api.save(text, ++version); }, reopen: () => api.read() };
+      return {
+        async edit(text) {
+          if (process.env.MODE === 'late-version') return api.save(await api.prepare(text), ++version);
+          const revision = ++version;
+          return api.save(await api.prepare(text), revision);
+        },
+        reopen: () => api.read(),
+      };
     }
   `);
-  for (const mode of ['versioned', 'stale', 'disabled']) {
+  for (const mode of ['versioned', 'late-version', 'stale', 'disabled']) {
     const output = exercise(cwd, mode, mode === 'versioned' ? 0 : 1);
     assert.match(output, /Reopening shows the latest edit/);
     assert.match(output, /A single edit survives/);
-    if (mode === 'stale') assert.match(output, /# fail 1/);
+    if (mode === 'stale' || mode === 'late-version') assert.match(output, /# fail 1/);
     if (mode === 'disabled') assert.match(output, /# fail 2/);
   }
 });

@@ -39,13 +39,16 @@ PASS  Reachgate checks in this run
   PASS  Switching feeds during Refresh keeps the new feed in either reply order
     src/components/Home/refresh.test.jsx:141
     Combinations tried 4 · task switch limit 2 · fault limit 2
+    Varied explicit choices, execution order
 ```
+
+The count alone cannot tell you what changed. Two earlier upload checks ran eight combinations each. They varied only explicit inputs. The scheduler never tried another order. Even when order varies, check that the action reached the wait you care about.
 
 For a custom test command use `npx reachgate report -- npm run test:unit`. See [report scope and exit codes](docs/cli.md).
 
 ## Write a check in an existing test
 
-The editor below starts each save in the background. The user types in order and the storage calls can finish in either order. Replace the fixture imports with your app's equivalents.
+This editor prepares text before saving. If it assigns version numbers when preparation finishes, an older edit can get the newest number. A test that only delays storage calls would miss that. Replace the fixture imports and waits with your app's equivalents.
 
 ```js
 import assert from 'node:assert/strict';
@@ -54,12 +57,14 @@ import { createEditor, createMemoryApi } from './editor.mjs';
 
 verifyTest('Reopening shows the latest edit even when saves overlap', async sim => {
   const api = createMemoryApi();
+  api.prepare = sim.fn(api.prepare.bind(api), { name: 'prepare', twoPhase: false });
   api.save = sim.fn(api.save.bind(api), { name: 'save' });
   const editor = createEditor(api);
   await sim.concurrent({
-    typing() {
-      editor.edit('Hello');
-      editor.edit('Hello world');
+    async typing() {
+      const first = editor.edit('Hello');
+      const second = editor.edit('Hello world');
+      await Promise.all([first, second]);
     },
   });
   assert.equal(await editor.reopen(), 'Hello world');
@@ -80,7 +85,7 @@ FAIL  checkout handles concurrent pay, webhook, and cancel (buggy) (23ms)
   Rule broken:
     Customer charged $200 for a $100 order (double charge!)
 
-  Exact sequence that broke it (replayed cleanly twice on fresh runs):
+  Recorded sequence:
      1. pay()              read ord-1 → {"id":"ord-1","total":100,"currency":"USD","status":"pending"}
      2. pay()              stripe.charge("ord-1", 100, "key_0.6270739405881613") → {"chargeId":"ch_1"}
      3. pay()              stripe.charge TIMED OUT on caller (after stripe.charge already processed it!)
@@ -98,8 +103,9 @@ FAIL  checkout handles concurrent pay, webhook, and cancel (buggy) (23ms)
 
 ```text
 PASS  checkout handles concurrent pay, webhook, and cancel (fixed) (46ms)
-  ✓ 163 timing & failure combinations tested (0 bugs · all combinations up to 1 task switch(es) & 2 fault(s) checked)
-  ✓ All 2 expected outcomes reached: paid, cancelled
+  ✓ Combinations tried 163 · all combinations up to 1 task switch(es) & 2 fault(s) checked
+  Varied execution order, injected faults
+  ✓ Outcomes observed (2) · paid, cancelled
   ✓ 64% of examples/checkout-race/checkout.mjs executed (never called: chargeCount(), ...)
 ```
 
@@ -121,7 +127,8 @@ FAIL  PR behavioral diff: history loading across reconnect
 INCOMPLETE  agent orchestrator ref-counted lease handles 2 parallel tools + cancel (2ms)
 
   Could not finish checking: hit schedule budget (1 schedules) before finishing all combinations within 1 task switch(es).
-  Checked 1 combination(s) so far with 0 bugs found, but more remain unchecked.
+  Combinations tried 1 · more remain unchecked
+  No alternatives tried
 ```
 
 ## CLI

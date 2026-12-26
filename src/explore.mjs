@@ -384,6 +384,7 @@ export async function exploreSchedules(fn, userOptions = {}) {
   buckets[0].push({ prefix: [], preemptions: 0, faults: 0 });
 
   let schedulesRun = 0;
+  const varied = new Set();
   let exhaustive = true;
   const boundCutoffs = { preemptions: 0, faults: 0 };
   let stoppedBy = 'exhausted';
@@ -426,6 +427,8 @@ export async function exploreSchedules(fn, userOptions = {}) {
         if (stepIdx < prefix.length) {
           picked = prefix[stepIdx];
           if (picked >= ctx.count) picked = defaultContinuation(ctx);
+          // A queued alternative only counts once execution actually reaches it.
+          if (stepIdx === prefix.length - 1 && picked !== defaultContinuation(ctx)) varied.add(ctx.kind);
         } else {
           picked = defaultContinuation(ctx);
           for (let alt = 0; alt < ctx.count; alt++) {
@@ -571,6 +574,7 @@ export async function exploreSchedules(fn, userOptions = {}) {
     ok: verdict === 'pass',
     verdict,
     schedulesRun,
+    varied: [...varied],
     maxPreemptions: opts.maxPreemptions,
     maxFaultsPerRun: opts.maxFaultsPerRun,
     exhaustive,

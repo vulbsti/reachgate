@@ -5,7 +5,7 @@
     "memoryGb": 63,
     "os": "linux 7.0.0-44-generic",
     "node": "v26.9.0",
-    "load": "7.27 5.57 5.44"
+    "load": "1.78 1.79 1.90"
   },
   "rows": [
     {
@@ -15,8 +15,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 4,
-      "engineMs": 16,
-      "wallMs": 74,
+      "engineMs": 10,
+      "wallMs": 54,
       "outcomes": "paid, cancelled"
     },
     {
@@ -26,8 +26,8 @@
       "expectExit": 0,
       "verdict": "pass",
       "schedulesRun": 163,
-      "engineMs": 48,
-      "wallMs": 127,
+      "engineMs": 29,
+      "wallMs": 71,
       "outcomes": "paid, cancelled"
     },
     {
@@ -37,8 +37,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 24,
-      "engineMs": 11,
-      "wallMs": 76,
+      "engineMs": 16,
+      "wallMs": 86,
       "outcomes": "cancelled"
     },
     {
@@ -49,7 +49,7 @@
       "verdict": "fail",
       "schedulesRun": 10,
       "engineMs": 13,
-      "wallMs": 74,
+      "wallMs": 65,
       "outcomes": "completed, cancelled"
     },
     {
@@ -59,8 +59,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 81,
-      "engineMs": 24,
-      "wallMs": 87,
+      "engineMs": 31,
+      "wallMs": 79,
       "outcomes": "completed, cancelled"
     },
     {
@@ -70,8 +70,8 @@
       "expectExit": 0,
       "verdict": "pass",
       "schedulesRun": 60,
-      "engineMs": 22,
-      "wallMs": 84,
+      "engineMs": 14,
+      "wallMs": 60,
       "outcomes": "completed, cancelled"
     },
     {
@@ -81,8 +81,8 @@
       "expectExit": 0,
       "verdict": "pass",
       "schedulesRun": 14,
-      "engineMs": 17,
-      "wallMs": 94,
+      "engineMs": 9,
+      "wallMs": 66,
       "outcomes": "busy, error"
     },
     {
@@ -92,8 +92,8 @@
       "expectExit": 1,
       "verdict": "fail",
       "schedulesRun": 2,
-      "engineMs": 29,
-      "wallMs": 235,
+      "engineMs": 8,
+      "wallMs": 61,
       "outcomes": ""
     },
     {
@@ -103,8 +103,8 @@
       "expectExit": 0,
       "verdict": "pass",
       "schedulesRun": 52,
-      "engineMs": 31,
-      "wallMs": 170,
+      "engineMs": 16,
+      "wallMs": 86,
       "outcomes": "committed, fenced-out, no-lease"
     }
   ]

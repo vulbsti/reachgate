@@ -142,6 +142,8 @@ export interface VerifyResult {
   diverged: boolean;
   errorMismatch: { expected: string; actual: string } | null;
   schedulesRun: number;
+  /** Kinds of alternative actually tried during search. A single replay tries no alternatives. */
+  varied: SemanticStep['kind'][];
   maxPreemptions: number;
   maxFaultsPerRun: number;
   exhaustive: boolean;

@@ -42,6 +42,11 @@ export function formatLineRanges(lines, maxRanges = 8) {
   return out.join(', ');
 }
 
+export function formatVariations(varied) {
+  const labels = { choice: 'explicit choices', schedule: 'execution order', fault: 'injected faults' };
+  return varied.length ? 'Varied ' + varied.map(kind => labels[kind]).join(', ') : 'No alternatives tried';
+}
+
 /** Plain-English, zero-FV-jargon terminal formatter for PASS, FAIL, and INCOMPLETE verdicts. */
 export function formatResult(name, result) {
   const L = [];
@@ -55,7 +60,8 @@ export function formatResult(name, result) {
     if (result.failure && !result.failure.reproducible) {
       L.push('  Check for module-level shared caches, real network calls, or unmocked I/O.');
     } else if (result.stoppedBy === 'maxSchedules') {
-      L.push(`  Checked ${result.schedulesRun} combination(s) so far with 0 bugs found, but more remain unchecked.`);
+      L.push(`  Combinations tried ${result.schedulesRun} · more remain unchecked`);
+      if (result.varied) L.push(`  ${formatVariations(result.varied)}`);
     }
     return L.join('\n');
   }
@@ -83,7 +89,7 @@ export function formatResult(name, result) {
     const trace = f.run.trace;
     if (trace.length > 0) {
       const taskWidth = Math.min(24, Math.max(...trace.map((e) => e.task.length + 2)));
-      L.push('  Exact sequence that broke it (replayed cleanly twice on fresh runs):');
+      L.push('  Recorded sequence:');
       trace.forEach((e, i) => {
         const who = e.task === 'clock' ? '[clock]' : `${e.task}()`;
         L.push(`    ${String(i + 1).padStart(2)}. ${who.padEnd(taskWidth)}  ${e.text}`);
@@ -109,22 +115,26 @@ export function formatResult(name, result) {
     L.push(`  Expected outcome(s) never happened: ${result.missingOutcomes.join(', ')}`);
     const seen = Object.keys(result.outcomes);
     L.push(`  Outcomes that actually occurred:    ${seen.length ? seen.join(', ') : '(none)'}`);
-    L.push(`  Tested ${result.schedulesRun} timing & failure combinations, but none reached [${result.missingOutcomes.join(', ')}].`);
+    L.push(`  Tried ${result.schedulesRun} combinations, but none reached [${result.missingOutcomes.join(', ')}].`);
     L.push('  Either the code silently broke that path, or the test setup cannot trigger it.');
     return L.join('\n');
   }
 
   const timeStr = result.ms >= 1000 ? `${(result.ms / 1000).toFixed(2)}s` : `${result.ms}ms`;
+  L.push(`PASS  ${name} (${timeStr})`);
+  if (result.replayed) {
+    L.push('  One schedule replayed without failure. Run the full check to explore alternatives.');
+    return L.join('\n');
+  }
   const scopeNote = result.exhaustive
     ? 'all combinations in this test checked'
     : `all combinations up to ${result.maxPreemptions} task switch(es) & ${result.maxFaultsPerRun} fault(s) checked`;
-  L.push(`PASS  ${name} (${timeStr})`);
-  L.push(`  ✓ ${result.schedulesRun} timing & failure combinations tested (0 bugs · ${scopeNote})`);
+  L.push(`  ✓ Combinations tried ${result.schedulesRun} · ${scopeNote}`);
+  if (result.varied) L.push(`  ${formatVariations(result.varied)}`);
 
   const reached = Object.keys(result.outcomes);
   if (reached.length > 0) {
-    const label = result.expectedOutcomes.length ? `All ${reached.length} expected outcomes reached` : `${reached.length} outcomes reached`;
-    L.push(`  ✓ ${label}: ${reached.join(', ')}`);
+    L.push(`  ✓ Outcomes observed (${reached.length}) · ${reached.join(', ')}`);
   }
 
   if (result.coverage && result.coverage.length > 0) {
@@ -138,7 +148,7 @@ export function formatResult(name, result) {
       if (c.uncoveredLines.length) {
         parts.push(`untested lines: ${formatLineRanges(c.uncoveredLines)}`);
       }
-      const detail = parts.length ? ` (${parts.join(' · ')})` : ' (every branch executed)';
+      const detail = parts.length ? ` (${parts.join(' · ')})` : '';
       L.push(`  ✓ ${c.percent}% of ${c.file} executed${detail}`);
     }
   }

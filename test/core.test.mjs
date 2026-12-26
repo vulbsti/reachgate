@@ -28,7 +28,35 @@ test('exact exploration checks all 4 of 4 independent sim.choice combinations (z
   assert.equal(res.verdict, 'fail');
   assert.equal(res.ok, false);
   assert.match(res.text, /Both inputs reached/);
+  assert.deepEqual(res.varied, ['choice']);
   assert.equal(seen.has('true,true'), true);
+});
+
+test('reports the alternatives exercised, separately from limits, run count and replay', async () => {
+  const inputs = sim => {
+    for (const key of ['draft', 'retry', 'tab']) sim.choice(key, [false, true]);
+    sim.outcome('saved');
+  };
+  const choices = await verify('save', inputs, { coverage: false });
+  assert.equal(choices.schedulesRun, 8);
+  assert.deepEqual(choices.varied, ['choice']);
+  assert.match(choices.text, /Varied explicit choices$/m);
+
+  const replay = await verify('save', inputs, { replay: choices.outcomes.saved });
+  assert.equal(replay.verdict, 'pass');
+  assert.deepEqual(replay.varied, []);
+  assert.match(replay.text, /One schedule replayed/);
+  assert.doesNotMatch(replay.text, /all combinations|Varied/);
+
+  const overlap = async sim => {
+    const save = sim.fn(() => {}, { name: 'save', faults: ['error'], twoPhase: false });
+    await sim.concurrent({ edit: () => Promise.allSettled([save(), save()]) });
+  };
+  const limited = await verify('edit', overlap, { coverage: false, maxFaultsPerRun: 0 });
+  assert.deepEqual(limited.varied, ['schedule']);
+  assert.match(limited.text, /Varied execution order$/m);
+  const full = await verify('edit', overlap, { coverage: false });
+  assert.deepEqual(full.varied.sort(), ['fault', 'schedule']);
 });
 
 test('hitting maxSchedules returns INCOMPLETE, never green PASS', async () => {
@@ -39,7 +67,9 @@ test('hitting maxSchedules returns INCOMPLETE, never green PASS', async () => {
   assert.equal(res.ok, false);
   assert.equal(res.verdict, 'incomplete');
   assert.equal(res.stoppedBy, 'maxSchedules');
+  assert.deepEqual(res.varied, []);
   assert.match(res.text, /^INCOMPLETE/);
+  assert.match(res.text, /No alternatives tried/);
 });
 
 test('abandoned unsettled async call returns INCOMPLETE mechanically', async () => {

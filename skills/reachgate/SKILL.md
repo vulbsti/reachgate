@@ -10,11 +10,11 @@ description: Investigate user-visible failures when JavaScript or TypeScript wor
 Read the changed path and the nearest test. Pick one plausible loss a user would care about. Prefer the standard application path over an unusual adapter. See [PATTERNS.md](PATTERNS.md) for examples.
 
 1. **Find the actual effect.** Where does the app finally write, send or display the result? What would prove it wrong from the receiving side? Use distinct data and read the result independently of the writer's cache.
-2. **Work backwards.** Which inputs must be ready? What earlier work can still change them? Follow helpers and callbacks between the last check and the effect. What could change during those waits? Exclude orders ruled out by the UI, a queue or the real dependency.
-3. **Exercise the risky interval.** Wait for evidence the operation started. Hold a reply, perform the allowed action, then release it. Try the last meaningful wait even if an earlier one is guarded. For cancellation distinguish queued work from running work and try a replacement when allowed.
+2. **Work backwards.** Which inputs must be ready? Where does the code first record the action or reserve its place? Look inside helpers for waits **before** that point and **after** the last guard. A queue can preserve arrival order while losing the user's order.
+3. **Exercise the risky interval.** Compare ordinary use with a slow first action and a quick second one. Use two supported inputs that take different preparation paths. Start the first, hold its preparation or reply, take the next allowed action, then release it. Respect what the UI and dependency permit. For cancellation also try a replacement if allowed.
 4. **Follow through.** Let old work settle. Check both visible and durable results, then take one ordinary next action. Can that carry a stale result forward? Check uninterrupted use too. A fix that silently drops work must fail.
 
-Reproduce suspected harm through real entry points with local fixtures, never live providers. Compare against the starting behavior. If the problem affects the requested change, prefer the existing mechanism that decides which work is current. Avoid redesigning unrelated behavior for a hypothetical adapter. Separate other findings and explain uncertain product choices.
+Reproduce suspected harm through real entry points with local fixtures, never live providers. Compare against the starting behavior. Fix the requested path first, reusing the mechanism that decides which work is current. If a second issue requires a different storage or ordering contract, report its evidence and tradeoff separately before adding a queue or changing that contract.
 
 Leave the smallest test that catches the failure in the normal suite. Confirm the named test fails on broken behavior and passes on the fix. Tell the user what could happen, when, which test protects it and what remains unverified. Distinguish one-off experiments from lasting checks.
 
@@ -22,44 +22,47 @@ Leave the smallest test that catches the failure in the normal suite. Confirm th
 
 A small ordinary test can cover a known order. Use Reachgate to vary **when** an action happens. Control the dependency the application actually awaits. Wrapping only the final write cannot interrupt its preparation. Reset fixtures per run. Keep ordered steps in one task. For a moving interruption use separate tasks with a signal from the first real event, as in the [Stop example](PATTERNS.md#let-stop-move-between-waits). `sim.concurrent` can start any task first.
 
-Example for an editor whose synchronous `edit` starts a background save. Replace the fixture imports with the project's own. Each run starts with an empty document. Reads on reopen bypass the editor cache.
+Example for an editor that prepares text before saving. Each edit returns a promise. Reopening reads stored text. Adapt the fixtures and waits to the real app.
 
 <!-- prettier-ignore -->
 ```js
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import { verifyTest } from 'reachgate/node-test';
 import { createEditor, createMemoryApi } from './editor.mjs';
 
 verifyTest('Reopening shows the latest edit even when saves overlap', async sim => {
   const api = createMemoryApi();
+  api.prepare = sim.fn(api.prepare.bind(api), { name: 'prepare', twoPhase: false });
   api.save = sim.fn(api.save.bind(api), { name: 'save' });
   const editor = createEditor(api);
 
   await sim.concurrent({
-    typing() {
-      editor.edit('Hello');
-      editor.edit('Hello world');
+    async typing() {
+      const first = editor.edit('Hello');
+      const second = editor.edit('Hello world');
+      await Promise.all([first, second]);
     },
   });
   assert.equal(await editor.reopen(), 'Hello world');
 });
 
-verifyTest('A single edit survives reopening', async sim => {
-  const api = createMemoryApi();
-  api.save = sim.fn(api.save.bind(api), { name: 'save' });
-  const editor = createEditor(api);
-  await sim.concurrent({ typing: () => editor.edit('Good morning') });
+test('A single edit survives reopening', async () => {
+  const editor = createEditor(createMemoryApi());
+  await editor.edit('Good morning');
   assert.equal(await editor.reopen(), 'Good morning');
 });
 ```
 
-If calls return promises, start them in order, then await both together when the UI permits overlap. If the app queues the second operation, preserve its queue. Verify the late delivery really reached the code. A passing check can otherwise miss the intended case. For a stream or UI, look between updates too. A later render can hide a lost message.
+The edits start in order. Preparation and saving can finish in either order. Wrapping only `save` misses an editor that assigns version numbers **after** preparation. Preserve the app's real queue. For a stream or UI, look between updates too. A later render can hide a lost message.
 
 For Vitest or ESM-capable Jest use `import { createVerifyTest } from 'reachgate/vitest'` and `const verifyTest = createVerifyTest(test)` with the runner's own `test`. Or use `await assertVerified(name, fn)` from `reachgate` in an async test. If the runner cannot load ESM, keep an ordinary regression test and disclose the limit. Avoid changing production architecture just to load a test.
 
 A replay only checks repeatability under the same assumptions. Confirm the sequence without the simulator. Correct impossible orders in the test. After a fix, rerun fresh exploration.
 
 ## Read the result
+
+Check what varied. Eight combinations can be eight explicit inputs with no change in execution order. Even when order varied, confirm the action reached the intended wait (see `sim.expectOutcome` below). If one ordinary test catches the same failure, keep just that test.
 
 - **Project test runner** uses its own exit codes. Inspect the named test and error. Both `ReachgateFailureError` and `ReachgateIncompleteError` can make it exit 1. A green runner with a skipped or undiscovered test provides no evidence for that case.
 - **Standalone CLI** uses `reachgate run` for exported checks only. Exit 0 means pass within the tested bounds. Exit 1 calls for investigation, including the possibility of a bad check. Exit 2 means usage error. Exit 3 means incomplete. Repair or disclose gaps such as budget caps, uncontrolled waits or diverged replay.

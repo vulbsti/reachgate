@@ -38,6 +38,14 @@ verifyTest('Reopening keeps the latest edit', checkEditor, {
 
 Each invocation collects fresh records from its test processes in a temporary directory and removes it on normal exit. It never reads old `.reachgate/report.json` files. Rows include the test location when available, combinations tried, bounds and any declared assumptions or gaps. A failed check includes a short problem description. Test output goes to stderr. `--quiet` hides child output, including diagnostic logs. `--json` emits `verdict`, `runnerExitCode` and `checks` on stdout.
 
+`varied` lists the kinds of alternative actually tried in a search. Find it on the `verify()` result, each `run --json` result and each completed `report --json` check.
+
+- `choice` means the check selected an alternative from `sim.choice`. These can be inputs or explicitly scripted orders.
+- `schedule` means the scheduler tried another execution order among ready tasks, operations or timers.
+- `fault` means a simulated failure was injected.
+
+Limits, alternatives still waiting in the queue and single replays do not count. A single path can be useful. To establish that an action actually ran during a specific wait, record the phase and require it with `sim.expectOutcome` as in the [Stop example](../skills/reachgate/PATTERNS.md#let-stop-move-between-waits).
+
 - A failed check yields exit 1 even if the runner swallows it.
 - No checks, a skipped registration, an unfinished check, a successful single replay or an explicit gap yields exit 3 in the absence of a failed check. Gaps leave the original assertion and the project's normal test exit code unchanged.
 - Otherwise, a nonzero test command yields exit 1. Exit 0 requires at least one observed pass and a successful command. This says nothing about missing files or undeclared requirements.
