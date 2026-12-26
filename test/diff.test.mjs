@@ -11,6 +11,27 @@ import { BuggyHistoryLoader, FixedHistoryLoader } from '../examples/history-load
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname);
 
+test('outcomes distinguish actual values from text through assertions, coverage and diff', async () => {
+  const options = { coverage: false };
+  for (const [value, text] of [[false, 'false'], [1, '1'], [null, 'null'], [{ paid: false }, '{"paid":false}']]) {
+    const wrong = await verify('wrong type', sim => sim.expectOutcome(value, [text]), options);
+    assert.equal(wrong.verdict, 'fail', 'text must not satisfy typed membership or vice versa');
+    const partial = await verify('partial', sim => sim.expectOutcome(value, [value, text]), options);
+    assert.deepEqual(partial.missingOutcomes, [text]);
+    const base = await verify('response', sim => sim.observe(value), options);
+    const diff = await compareBehavioralDiff('response', base, sim => sim.observe(text), options);
+    assert.equal(diff.verdict, 'fail');
+  }
+  const labels = ['paid', 'value:false', 'string:value:false'];
+  const matched = await verify('mixed', sim => {
+    sim.expectOutcome({ amount: 1, paid: false }, [{ paid: false, amount: 1 }]);
+    sim.outcome(false);
+    for (const label of labels) sim.outcome(label);
+  }, { ...options, expectOutcomes: labels });
+  assert.equal(matched.verdict, 'pass');
+  assert.equal(Object.keys(matched.outcomes).length, 5);
+});
+
 test('compareBehavioralDiff never erases INCOMPLETE when maxSchedules cuts search short (even if witnesses recover)', async () => {
   const three = async (sim) => sim.expectOutcome(sim.choice('state', ['a', 'b', 'c']), ['a', 'b', 'c']);
   const base = await verify('identical code', three, { coverage: false });

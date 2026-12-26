@@ -4,7 +4,7 @@
 //   • Honest 3-state verdicts: 'pass' | 'fail' | 'incomplete' (budget hit or abandoned async call)
 //   • Sequence-to-observation recording for regression diffing without bug-specific invariants
 //   • Sound fault + preemption shrinker (opt-in task dropping) + mandatory double-replay check
-import { runOnce, ReplayDivergedError, UncontrolledWaitError } from './sim.mjs';
+import { outcomeKey, runOnce, ReplayDivergedError, UncontrolledWaitError } from './sim.mjs';
 import { startCoverage } from './coverage.mjs';
 
 export const EXPLORE_DEFAULTS = {
@@ -392,7 +392,7 @@ export async function exploreSchedules(fn, userOptions = {}) {
 
   const outcomeWitnesses = new Map();
   const sequenceObservations = new Map();
-  const expectedOutcomes = new Set(opts.expectOutcomes ?? []);
+  const expectedOutcomes = new Set(Array.from(opts.expectOutcomes ?? [], outcomeKey));
   const excludedTasks = new Set(opts.excludedTasks ?? []);
   const unsettledCallsInPassingRuns = new Set(); // per-run: any passing run leaving a call unsettled is a completeness gap
   const everYieldedBlocks = new Set();

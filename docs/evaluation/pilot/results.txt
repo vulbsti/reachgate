@@ -1,0 +1,80 @@
+First grading run, before scheduler changes
+
+
+=== ARM-A ===
+  editor/rapid-autosave: incomplete (started async call(s) [save("doc-1", "Hello world"), save("doc-1", "Hello")] never finished)
+  editor/switch-doc: incomplete (started async call(s) [save("doc-1", "new-1")] never finished)
+  editor/reopen-same-doc: pass (ok)
+  chat/stop-and-followup: incomplete (started async call(s) [chunk("first", 0), chunk("first", 1), chunk("first", 2), chunk("first", 3)] never finished)
+  uploader/timeout-retry-dedup: pass (ok)
+  uploader/cancel-mid-retry: incomplete (started async call(s) [put("f1", "bytes", {"idempotencyKey":"f1:1","signal":{}})] never finished)
+
+=== ARM-B ===
+  editor/rapid-autosave: incomplete (started async call(s) [save("doc-1", "Hello world"), save("doc-1", "Hello")] never finished)
+  editor/switch-doc: incomplete (started async call(s) [save("doc-1", "new-1")] never finished)
+  editor/reopen-same-doc: fail (new-1 never persisted
+
+'old-1' !== 'new-1'
+)
+  chat/stop-and-followup: incomplete (started async call(s) [chunk("first", 0), chunk("first", 1), chunk("first", 2), chunk("first", 3)] never finished)
+  uploader/timeout-retry-dedup: pass (ok)
+  uploader/cancel-mid-retry: incomplete (started async call(s) [put("f1", "bytes", {"idempotencyKey":"f1:1","signal":{}})] never finished)
+
+=== ARM-C ===
+  editor/rapid-autosave: pass (ok)
+  editor/switch-doc: pass (ok)
+  editor/reopen-same-doc: pass (ok)
+  chat/stop-and-followup: pass (ok)
+  uploader/timeout-retry-dedup: pass (ok)
+  uploader/cancel-mid-retry: pass (ok)
+
+Later grading run, after scheduler and grader changes
+
+
+=== ARM-A ===
+  editor/rapid-autosave: pass (28 scheds · ok)
+  editor/switch-doc: fail (2 scheds · doc-2 text corrupted
++ actual - expected
+
++ 'new-1'
+- 'doc-2-text'
+)
+  editor/reopen-same-doc: pass (10 scheds · ok)
+  chat/stop-and-followup: fail (11 scheds · follow-up text corrupted
+
+'' !== 'B1B2'
+)
+  uploader/timeout-retry-dedup: pass (7 scheds · ok)
+  uploader/cancel-mid-retry: pass (15 scheds · ok)
+
+=== ARM-B ===
+  editor/rapid-autosave: pass (28 scheds · ok)
+  editor/switch-doc: fail (2 scheds · doc-2 text corrupted
++ actual - expected
+
++ 'new-1'
+- 'doc-2-text'
+)
+  editor/reopen-same-doc: fail (3 scheds · reopen showed stale old-1 instead of new-1!
+
+'old-1' !== 'new-1'
+)
+  chat/stop-and-followup: pass (112 scheds · ok)
+  uploader/timeout-retry-dedup: pass (7 scheds · ok)
+  uploader/cancel-mid-retry: pass (15 scheds · ok)
+
+=== ARM-C ===
+  editor/rapid-autosave: pass (28 scheds · ok)
+  editor/switch-doc: fail (2 scheds · doc-2 text corrupted
++ actual - expected
+
++ 'new-1'
+- 'doc-2-text'
+)
+  editor/reopen-same-doc: pass (10 scheds · ok)
+  chat/stop-and-followup: fail (11 scheds · follow-up text corrupted
+
+'' !== 'B1B2'
+)
+  uploader/timeout-retry-dedup: pass (7 scheds · ok)
+  uploader/cancel-mid-retry: pass (15 scheds · ok)

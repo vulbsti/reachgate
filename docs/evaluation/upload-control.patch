@@ -1,0 +1,24 @@
+--- a/lib/upload.ts
++++ b/lib/upload.ts
+@@ -80,4 +80,5 @@
+   // True if the current PATCH request has been aborted
+   private _aborted = false
++  private _abortCount = 0
+
+   // The file's size in bytes
+@@ -230,5 +231,8 @@
+
+   private async _prepareAndStartUpload(): Promise<void> {
+-    this._fingerprint = await this.options.fingerprint(this.file, this.options)
++    const atStart = this._abortCount
++    const fingerprint = await this.options.fingerprint(this.file, this.options)
++    if (atStart !== this._abortCount) return
++    this._fingerprint = fingerprint
+     if (this._fingerprint == null) {
+       log(
+@@ -463,4 +467,5 @@
+     // Set the aborted flag before any `await`s, so no new requests are started.
+     this._aborted = true
++    this._abortCount++
+
+     // Stop any parallel partial uploads, that have been started in _startParallelUploads.

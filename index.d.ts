@@ -42,9 +42,11 @@ export interface SimHandle {
   uuid(): string;
   fn<F extends (...args: any[]) => any>(func: F, opts?: WrapFunctionOptions): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
   fetch<F extends (...args: any[]) => any>(handler: F, opts?: Omit<WrapFunctionOptions, 'formatArgs'>): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
+  stream<T>(iterable: AsyncIterable<T>, opts?: { name?: string; faults?: FaultKind[]; twoPhase?: boolean }): AsyncIterable<T>;
   choice<T>(label: string, options: readonly T[]): T;
-  observe(label: string): string;
-  outcome(label: string): void;
+  /** Record an observation. Non-string values and lookalike text have different outcome keys. */
+  observe(label: unknown): string;
+  outcome(label: unknown): void;
   expectOutcome<T>(actual: T, allowed: readonly T[]): void;
   store<T extends Record<string, any> = Record<string, any>>(initial?: T, opts?: { name?: string }): SimStore<T>;
   service<T extends Record<string, any>>(impl: T, opts?: WrapServiceOptions): T;
@@ -52,6 +54,10 @@ export interface SimHandle {
 }
 
 export interface VerifyOptions {
+  /** Dependency or environment assumptions to show with this check in reachgate report. */
+  assumptions?: readonly string[];
+  /** Explicitly unverified behavior. Marks the report incomplete without changing the assertion. */
+  gaps?: readonly string[];
   maxPreemptions?: number;
   maxSchedules?: number;
   maxFaultsPerRun?: number;
@@ -62,7 +68,8 @@ export interface VerifyOptions {
   shrinkTasks?: boolean;
   verifyDeterminism?: boolean;
   checkMissingOutcomes?: boolean;
-  expectOutcomes?: string[];
+  /** Raw expected values, compared using the same keys as sim.outcome(). */
+  expectOutcomes?: readonly unknown[];
   replay?: string | SemanticSchedule;
   cwd?: string;
   ignoreCoverage?: string[];
@@ -208,11 +215,13 @@ export class LoadError extends Error {
   usage: boolean;
 }
 
+/** Standalone CLI exit codes. Project test runners interpret thrown errors themselves. */
 export const EXIT: { readonly PASS: 0; readonly FAIL: 1; readonly USAGE: 2; readonly INCOMPLETE: 3 };
 export const EXPLORE_DEFAULTS: Required<Pick<VerifyOptions, 'maxPreemptions' | 'maxSchedules' | 'maxFaultsPerRun' | 'seed' | 'captureGlobals' | 'coverage' | 'shrink' | 'shrinkTasks' | 'verifyDeterminism' | 'checkMissingOutcomes'>>;
 export const SNAPSHOT_FORMAT: 2;
 
 export function verify(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
+/** Throws ReachgateFailureError or ReachgateIncompleteError for non-passing checks. */
 export function assertVerified(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
 export function defineCheck(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): CheckDescriptor;
 export function defineSuite(checks: CheckDescriptor[] | Record<string, ((sim: SimHandle) => Promise<void> | void) | CheckDescriptor>): CheckDescriptor[];
@@ -228,5 +237,7 @@ export function decodeSchedule(token: string): SemanticSchedule;
 export function formatResult(name: string, result: VerifyResult): string;
 export function formatDiff(name: string, diff: BehavioralDiff): string;
 export function diagnoseFailure(run: VerifyFailure['run']): string | null;
+/** Import from reachgate/node-test. */
 export function verifyTest(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): any;
+/** Import from reachgate/vitest and pass Vitest or ESM-capable Jest test. */
 export function createVerifyTest(runnerTest: (name: string, fn: () => Promise<void>) => any): (name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions) => any;

@@ -102,6 +102,35 @@ test('CLI init scaffolds starter checks and config (JS and --ts)', async () => {
   }
 });
 
+test('CLI setup integrates skill and idempotent AGENTS.md/CLAUDE.md without dropping toy files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reachgate-setup-'));
+  try {
+    writeFileSync(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'my-app', devDependencies: { vitest: '^2.0.0', typescript: '^5.0.0' }, scripts: { test: 'vitest run' } }, null, 2) + '\n',
+    );
+    writeFileSync(join(dir, 'CLAUDE.md'), '# Existing instructions\n');
+
+    const r1 = await runCli(['setup'], dir);
+    assert.equal(r1.code, 0);
+    assert.match(r1.out, /Detected: vitest \(TypeScript\)/);
+    assert.ok(existsSync(join(dir, '.agents', 'skills', 'reachgate', 'SKILL.md')));
+    assert.ok(existsSync(join(dir, '.agents', 'skills', 'reachgate', 'PATTERNS.md')));
+    assert.equal(existsSync(join(dir, 'reachgate.checks.mjs')), false, 'setup must not create toy demo files');
+    const claude1 = readFileSync(join(dir, 'CLAUDE.md'), 'utf8');
+    assert.match(claude1, /reachgate\/vitest/);
+    assert.match(claude1, /# Existing instructions/);
+
+    // Re-running setup is idempotent (does not duplicate the managed section)
+    const r2 = await runCli(['setup'], dir);
+    assert.equal(r2.code, 0);
+    const claude2 = readFileSync(join(dir, 'CLAUDE.md'), 'utf8');
+    assert.equal(claude2, claude1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CLI --json isolates stdout from application console.log so output stays valid JSON', () => {
   const dir = mkdtempSync(join(tmpdir(), 'reachgate-json-'));
   try {

@@ -95,7 +95,8 @@ test('example: history-loader sequence diff catches both reconnect bugs without 
 
   const diff = await compareBehavioralDiff('history', rFix, buggyHistory.fn, { coverage: false });
   assert.equal(diff.ok, false);
-  assert.equal(diff.behaviorChanges.length, 2);
+  assert.ok(diff.behaviorChanges.some((c) => c.before === 'busy' && c.after === 'idle'));
+  assert.ok(diff.behaviorChanges.some((c) => c.before === 'error' && c.after === 'idle'));
 });
 
 test('example: lease-expiry catches write after virtual 5s lease timeout in <500ms, fencing token passes', async () => {

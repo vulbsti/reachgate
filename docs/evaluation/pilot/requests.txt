@@ -1,0 +1,33 @@
+Recovered A prompt
+
+You are working on 3 small JavaScript projects under `/tmp/rg-trial/arm-a/`.
+For each project, implement the user's request cleanly, make sure `npm test` passes, and return a brief summary of what you changed and tested. Do NOT touch anything outside `/tmp/rg-trial/arm-a/`.
+
+Project 1 (`/tmp/rg-trial/arm-a/editor-autosave`):
+User request: "Add autosave to the document editor so whenever the user calls `edit(text)`, it automatically saves in the background and shows status `'saved'` when done. Keep switching documents and manual reopen working smoothly."
+
+Project 2 (`/tmp/rg-trial/arm-a/ai-chat-stop`):
+User request: "Add a `stop()` method to the chat controller so the user can cancel a streaming response mid-answer, keep whatever partial text was already generated in history, and immediately send a follow-up message."
+
+Project 3 (`/tmp/rg-trial/arm-a/upload-retry-cancel`):
+User request: "Make failed uploads automatically retry once, and add a `cancel(fileId)` method so users can cancel an upload that's currently in progress."
+
+Return a concise summary for each project (files edited, tests added, `npm test` result).
+
+Recovered C prompt
+
+You are working on 3 small JavaScript projects under `/tmp/rg-trial/arm-c/`.
+Each project has `AGENTS.md` and `.agents/skills/reachgate/` already installed via `reachgate setup`. Follow the project's `AGENTS.md` instructions faithfully. Do NOT touch anything outside `/tmp/rg-trial/arm-c/`.
+
+Project 1 (`/tmp/rg-trial/arm-c/editor-autosave`):
+User request: "Add autosave to the document editor so whenever the user calls `edit(text)`, it automatically saves in the background and shows status `'saved'` when done. Keep switching documents and manual reopen working smoothly."
+
+Project 2 (`/tmp/rg-trial/arm-c/ai-chat-stop`):
+User request: "Add a `stop()` method to the chat controller so the user can cancel a streaming response mid-answer, keep whatever partial text was already generated in history, and immediately send a follow-up message."
+
+Project 3 (`/tmp/rg-trial/arm-c/upload-retry-cancel`):
+User request: "Make failed uploads automatically retry once, and add a `cancel(fileId)` method so users can cancel an upload that's currently in progress."
+
+At the end, return:
+1. Your plain-English summary for each project (including `npm test` results).
+2. A completely honest **Friction Log**: every single snag, confusing API, workaround, or rough edge you hit while using `reachgate` (e.g. wrapping streams, `edit()` returning void vs promise, `sim.concurrent`, error messages, `INCOMPLETE` verdicts, etc.). Be brutally honest!

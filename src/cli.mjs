@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync } from
 import { resolve, join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadChecks, readConfig, LoadError } from './load.mjs';
+import { runBehaviorReport, formatBehaviorReport, registerCheck } from './behavior-report.mjs';
 import { verify } from './verify.mjs';
 import { diffGit } from './diff.mjs';
 import { exportTest } from './export-test.mjs';
@@ -24,11 +25,13 @@ export const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8
 const HELP = `reachgate ${VERSION}: compiler-style async race & behavioral verifier for JS/TS.
 
 Usage:
+  reachgate setup                               integrate reachgate into an existing repo & coding-agent workflow
+  reachgate report      [-- command ...]        run project tests and summarize observed behavior checks
   reachgate run         [file]                  run async verification checks, write .reachgate/ reports & trace.html
   reachgate diff        --base <ref> [file]     compare behavior between git <ref> and working tree
   reachgate replay      [file] <token|file>     replay one recorded failure deterministically
-  reachgate export-test <replay.json>           generate a standalone zero-dependency node:test or Vitest regression test
-  reachgate init        [--ts]                  scaffold a starter check file and reachgate.config.json
+  reachgate export-test <replay.json>           generate an executable node:test or Vitest regression test
+  reachgate init        [--ts]                  scaffold a standalone starter check file and reachgate.config.json
 
 Options:
   --max-preemptions N     max task switches per schedule (default 2)
@@ -45,12 +48,12 @@ Options:
   --config FILE           config file (default reachgate.config.json)
   --filter TEXT           only run checks whose name contains TEXT
   --json                  print machine-readable JSON to stdout
-  --quiet                 suppress extra paths, print verdicts only
+  --quiet                 suppress extra paths, or hide test command output for report
   --force                 overwrite existing files in \`init\`
 
 Exit codes:
   0  PASS        all checks passed within stated bounds
-  1  FAIL        bug found, expected outcome unreachable, or behavioral regression
+  1  FAIL        check or test command failed, outcome unreachable, or behavior changed
   2  USAGE       invalid CLI arguments or missing config
   3  INCOMPLETE  budget hit, abandoned async call, non-deterministic code, or replay diverged`;
 
@@ -123,10 +126,24 @@ export async function main(argv = process.argv.slice(2), io = { out: (s) => proc
   const warn = (s) => io.err(s + '\n');
 
   try {
-    const { pos, flags } = parseArgs(argv);
+    const separator = argv[0] === 'report' ? argv.indexOf('--') : -1;
+    const { pos, flags } = parseArgs(separator < 0 ? argv : argv.slice(0, separator));
     if (flags.version) return say(VERSION), EXIT.PASS;
     const cmd = pos.shift();
     if (!cmd || flags.help || cmd === 'help') return say(HELP), cmd || flags.help ? EXIT.PASS : EXIT.USAGE;
+    if (cmd === 'report') {
+      if (process.env.REACHGATE_REPORT_DIR) throw new UsageError('nested report command, specify the underlying test command');
+      if (pos.length || Object.keys(flags).some(k => !['json', 'quiet'].includes(k))) {
+        throw new UsageError('use reachgate report [--quiet] [--json] [-- command ...]');
+      }
+      const project = separator < 0 ? detectProject(io.cwd) : null;
+      const command = project ? project.testCommand?.split(' ') : argv.slice(separator + 1);
+      if (!command?.length) throw new UsageError('specify a test command, e.g. reachgate report -- node --test');
+      const report = runBehaviorReport(command, io.cwd, flags.quiet, ['vitest', 'jest'].includes(project?.runner));
+      say(flags.json ? JSON.stringify(report, null, 2) : formatBehaviorReport(report));
+      return exitCodeOf(report.verdict);
+    }
+    if (cmd === 'setup') return runSetup(io.cwd, say);
     if (cmd === 'init') return runInit(flags, io.cwd, say);
     if (cmd === 'export-test') return runExportTest(pos, flags, io.cwd, say);
     if (!['run', 'diff', 'replay'].includes(cmd)) throw new UsageError(`unknown command "${cmd}" (see reachgate help)`);
@@ -186,7 +203,9 @@ export async function main(argv = process.argv.slice(2), io = { out: (s) => proc
       for (const c of checks) {
         // Precedence: defaults < config < check options < CLI flags
         const merged = { ...cfgOpts, ...c.options, ...cliOpts, cwd: io.cwd, ignoreCoverage: [resolve(baseCwd, fileSpec.split('#')[0])] };
+        const finish = registerCheck(c.name, merged, resolve(baseCwd, fileSpec.split('#')[0]));
         const r = await verify(c.name, c.fn, merged);
+        finish?.(r);
         if (r.failure) {
           const rf = join(outDir, 'replays', `${slug(c.name)}.json`);
           writeFileSync(rf, JSON.stringify(replayArtifact(c.name, fileSpec, r), null, 2) + '\n');
@@ -323,6 +342,91 @@ function runExportTest(pos, flags, cwd, say) {
   return EXIT.PASS;
 }
 
+function detectProject(cwd) {
+  let pkg = {};
+  try { pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) ?? {}; } catch { /* manual setup */ }
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const script = String(pkg.scripts?.test ?? '').trim();
+  const runners = [
+    ['vitest', /(?:^|[\s/])vitest(?=\s|$)/],
+    ['jest', /(?:^|[\s/])(?:jest|react-scripts\s+test)(?=\s|$)/],
+    ['node:test', /(?:^|\s)node\s+(?:-\S+\s+)*--test(?=\s|$)/],
+  ];
+  // Respect the active test command over a leftover dependency. Don't guess for custom scripts.
+  const matches = runners.filter(([name, re]) => script ? re.test(script) : Boolean(deps[name]));
+  const runner = matches.length === 1 ? matches[0][0] : null;
+  const manager = pkg.packageManager?.split?.('@')[0] ||
+    (['pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'].find(file => existsSync(join(cwd, file)))?.split(/[.-]/)[0]);
+  const pm = ['yarn', 'pnpm', 'bun'].includes(manager) ? manager : 'npm';
+  return {
+    runner,
+    testCommand: script && !/no test specified/i.test(script) ? (pm === 'bun' ? 'bun run test' : `${pm} test`) : null,
+    usesTs: existsSync(join(cwd, 'tsconfig.json')) || Boolean(deps.typescript),
+  };
+}
+
+function upsertManagedSection(filePath, section) {
+  const start = '<!-- reachgate:start -->';
+  const end = '<!-- reachgate:end -->';
+  const block = `${start}\n${section.trim()}\n${end}`;
+  if (!existsSync(filePath)) {
+    writeFileSync(filePath, `${block}\n`);
+    return 'created';
+  }
+  const existing = readFileSync(filePath, 'utf8');
+  const sIdx = existing.indexOf(start);
+  const eIdx = existing.indexOf(end);
+  if (sIdx !== -1 && eIdx !== -1 && eIdx > sIdx) {
+    const updated = existing.slice(0, sIdx) + block + existing.slice(eIdx + end.length);
+    writeFileSync(filePath, updated);
+    return 'updated';
+  }
+  const sep = existing.endsWith('\n') ? '\n' : '\n\n';
+  writeFileSync(filePath, `${existing}${sep}${block}\n`);
+  return 'updated';
+}
+
+function runSetup(cwd, say) {
+  const info = detectProject(cwd);
+  const skillRelDir = existsSync(join(cwd, '.claude'))
+    ? join('.claude', 'skills', 'reachgate')
+    : join('.agents', 'skills', 'reachgate');
+  const skillDest = join(cwd, skillRelDir);
+  mkdirSync(skillDest, { recursive: true });
+  for (const name of ['SKILL.md', 'PATTERNS.md']) {
+    copyFileSync(join(ROOT, 'skills', 'reachgate', name), join(skillDest, name));
+  }
+
+  const adapter = info.runner === 'node:test'
+    ? 'use `verifyTest` from `reachgate/node-test`.'
+    : info.runner
+      ? `use \`createVerifyTest(test)\` from \`reachgate/vitest\` with the project's ${info.runner} test function if it supports ESM.`
+      : 'identify the local runner first. Use `await assertVerified(...)` from `reachgate` inside an async test if supported.';
+  const section = [
+    '## Async verification (reachgate)',
+    '',
+    `For changes where requests, edits, retries, cancellation or streams can overlap, read \`${skillRelDir}/SKILL.md\` and \`${skillRelDir}/PATTERNS.md\`.`,
+    '- Identify what the user must see or keep. Test ordinary use too. For cancellation, distinguish work still queued from work already started. Wait for evidence it started, cancel, then let it finish late. If the user can start again, check that case too.',
+    '- A focused ordinary test is enough for a single known case. Use Reachgate when combinations of timing and failures would be easy to miss.',
+    `- Reuse existing fixtures. For Reachgate checks, ${adapter}`,
+    `- Keep user actions in their real order. Confirm suspected harm independently when practical. Leave the regression in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'} and confirm it runs. Preserve important cases from temporary experiments.`,
+    '- A runner can fail for a broken check or incomplete verification. Explain the consequence, which test protects it, any one-off checks and remaining gaps in plain language.',
+  ].join('\n');
+
+  const agentFiles = [];
+  const agentsMd = join(cwd, 'AGENTS.md');
+  const claudeMd = join(cwd, 'CLAUDE.md');
+  if (existsSync(agentsMd)) agentFiles.push(['AGENTS.md', upsertManagedSection(agentsMd, section)]);
+  if (existsSync(claudeMd)) agentFiles.push(['CLAUDE.md', upsertManagedSection(claudeMd, section)]);
+  if (agentFiles.length === 0) agentFiles.push(['AGENTS.md', upsertManagedSection(agentsMd, section)]);
+
+  say(`Detected: ${info.runner ?? 'runner unknown'}${info.usesTs ? ' (TypeScript)' : ''} · test command: ${info.testCommand ?? 'check project instructions'}`);
+  say(`Installed skill: ${skillRelDir}/SKILL.md, ${skillRelDir}/PATTERNS.md`);
+  say(`Instructions: ${agentFiles.map(([f, st]) => `${f} (${st})`).join(', ')}`);
+  say('Guidance installed. Ask your agent for a feature and check which tests actually ran.');
+  return EXIT.PASS;
+}
+
 function runInit(flags, cwd, say) {
   const isTs = !!flags.ts;
   const checkFile = isTs ? 'reachgate.checks.ts' : 'reachgate.checks.mjs';
@@ -350,6 +454,7 @@ function runInit(flags, cwd, say) {
   say(`  1. edit ${checkFile}: wire your real async code with sim.store / sim.service / sim.fn`);
   say('  2. reachgate run                 find race conditions & check outcomes');
   say('  3. reachgate diff --base main    compare PR behavior against main');
+  say('  tip: for existing repos + coding agents, run `reachgate setup` instead to integrate into your existing test suite.');
   return EXIT.PASS;
 }
 

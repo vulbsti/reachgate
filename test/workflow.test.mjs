@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { main } from '../src/cli.mjs';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+async function setup(t, pkg) {
+  const cwd = mkdtempSync(join(tmpdir(), 'reachgate-app-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  if (pkg) writeFileSync(join(cwd, 'package.json'), JSON.stringify(pkg));
+  let log = '';
+  assert.equal(await main(['setup'], { cwd, out: s => { log += s; }, err: assert.fail }), 0);
+  return { cwd, log, instructions: readFileSync(join(cwd, 'AGENTS.md'), 'utf8') };
+}
+
+test('setup prefers the active runner, handles Jest and leaves unknowns open', async t => {
+  const jest = await setup(t, { devDependencies: { jest: '30', vitest: '3' },
+    packageManager: 'pnpm@10', scripts: { test: 'cross-env CI=1 jest --runInBand' } });
+  assert.match(jest.log, /Detected: jest .*pnpm test/);
+  assert.match(jest.instructions, /createVerifyTest\(test\).*reachgate\/vitest/);
+  assert.doesNotMatch(jest.instructions, /node:test|node-test/);
+  assert.match((await setup(t, { scripts: { test: 'react-scripts test --env=jsdom' } })).log, /Detected: jest/);
+  assert.match((await setup(t, { devDependencies: { jest: '30' } })).log, /Detected: jest .*check project/);
+  assert.match((await setup(t, { scripts: { test: 'node --import=tsx --test' } })).instructions, /reachgate\/node-test/);
+  for (const pkg of [undefined, { devDependencies: { jest: '30', vitest: '3' } },
+    { scripts: { test: 'mocha' }, devDependencies: { vitest: '3' } },
+    { scripts: { test: 'vitest run && node --test' } }]) {
+    const { log, instructions } = await setup(t, pkg);
+    assert.match(log, /runner unknown/);
+    assert.doesNotMatch(instructions, /node-test|reachgate\/vitest/);
+    if (!pkg?.scripts) assert.doesNotMatch(instructions, /npm test/);
+  }
+});
+
+test('installed autosave example accepts versioned writes and rejects stale and disabled saves', async t => {
+  const { cwd } = await setup(t, { type: 'module', scripts: { test: 'node --test' } });
+  const md = readFileSync(join(cwd, '.agents/skills/reachgate/SKILL.md'), 'utf8');
+  const code = md.split('```js\n')[1].split('\n```')[0];
+  mkdirSync(join(cwd, 'node_modules'));
+  symlinkSync(root, join(cwd, 'node_modules/reachgate'), 'junction');
+  writeFileSync(join(cwd, 'autosave.test.mjs'), code);
+  writeFileSync(join(cwd, 'editor.mjs'), `
+    export function createMemoryApi() {
+      let text = '', newest = 0;
+      return {
+        async save(next, version) {
+          if (process.env.MODE === 'disabled') return;
+          if (process.env.MODE === 'stale' || version > newest) {
+            text = next;
+            newest = version;
+          }
+        },
+        read: async () => text,
+      };
+    }
+    export function createEditor(api) {
+      let version = 0;
+      return { edit(text) { void api.save(text, ++version); }, reopen: () => api.read() };
+    }
+  `);
+  for (const mode of ['versioned', 'stale', 'disabled']) {
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
+      cwd, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined, MODE: mode },
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, mode === 'versioned' ? 0 : 1, output);
+    assert.match(output, /Reopening shows the latest edit/);
+    assert.match(output, /A single edit survives/);
+    if (mode !== 'versioned') assert.match(output, /ReachgateFailureError/);
+    if (mode === 'stale') assert.match(output, /# fail 1/);
+    if (mode === 'disabled') assert.match(output, /# fail 2/);
+  }
+});
