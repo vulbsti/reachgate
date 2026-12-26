@@ -19,7 +19,9 @@ npx reachgate setup
 
 Setup installs the [agent instructions](skills/reachgate/SKILL.md) and [ten patterns](skills/reachgate/PATTERNS.md), then updates a managed section in `AGENTS.md` or `CLAUDE.md`. It recognizes common Vitest, Jest and `node:test` commands and leaves ambiguous runners open. No sample app or tests are added.
 
-Now ask for the feature in your own words, e.g. *“Add autosave to the editor.”* Look for the consequence the agent checked, an ordinary save that still works and a named test that runs with your suite. If the explanation feels vague, ask *“What could have gone wrong for me, and which test will catch it next time?”*
+Now ask for the feature in your own words, e.g. *“Add autosave to the editor.”* The instructions ask the agent to work back from the result you keep. Can an earlier edit finish late? After it finishes, does reopening show the right text? Does your next edit still save? Look for a short explanation and a named test in your normal suite.
+
+When an action can happen at several points, the agent can [let Reachgate vary when it happens](skills/reachgate/PATTERNS.md#let-stop-move-between-waits) and check that the test actually reached the important moments. A simple ordinary test is often enough to keep the protection. Rerun `npx reachgate setup` after upgrading to refresh the installed instructions.
 
 ## See what your project actually checks
 

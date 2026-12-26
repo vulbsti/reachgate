@@ -47,6 +47,7 @@ export interface SimHandle {
   /** Record an observation. Non-string values and lookalike text have different outcome keys. */
   observe(label: unknown): string;
   outcome(label: unknown): void;
+  /** Require membership now and every listed outcome across exploration, e.g. both interruption points and ordinary completion. */
   expectOutcome<T>(actual: T, allowed: readonly T[]): void;
   store<T extends Record<string, any> = Record<string, any>>(initial?: T, opts?: { name?: string }): SimStore<T>;
   service<T extends Record<string, any>>(impl: T, opts?: WrapServiceOptions): T;

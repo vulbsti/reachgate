@@ -37,13 +37,28 @@ test('setup prefers the active runner, handles Jest and leaves unknowns open', a
   }
 });
 
-test('installed autosave example accepts versioned writes and rejects stale and disabled saves', async t => {
+async function installedExample(t, file) {
   const { cwd } = await setup(t, { type: 'module', scripts: { test: 'node --test' } });
-  const md = readFileSync(join(cwd, '.agents/skills/reachgate/SKILL.md'), 'utf8');
+  const md = readFileSync(join(cwd, '.agents/skills/reachgate', file), 'utf8');
   const code = md.split('```js\n')[1].split('\n```')[0];
   mkdirSync(join(cwd, 'node_modules'));
   symlinkSync(root, join(cwd, 'node_modules/reachgate'), 'junction');
-  writeFileSync(join(cwd, 'autosave.test.mjs'), code);
+  writeFileSync(join(cwd, 'example.test.mjs'), code);
+  return cwd;
+}
+
+function exercise(cwd, mode, expected) {
+  const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
+    cwd, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined, MODE: mode },
+  });
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, expected, output);
+  if (expected === 1) assert.match(output, /ReachgateFailureError/);
+  return output;
+}
+
+test('installed autosave example accepts versioned writes and rejects stale and disabled saves', async t => {
+  const cwd = await installedExample(t, 'SKILL.md');
   writeFileSync(join(cwd, 'editor.mjs'), `
     export function createMemoryApi() {
       let text = '', newest = 0;
@@ -64,15 +79,27 @@ test('installed autosave example accepts versioned writes and rejects stale and 
     }
   `);
   for (const mode of ['versioned', 'stale', 'disabled']) {
-    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
-      cwd, encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined, MODE: mode },
-    });
-    const output = result.stdout + result.stderr;
-    assert.equal(result.status, mode === 'versioned' ? 0 : 1, output);
+    const output = exercise(cwd, mode, mode === 'versioned' ? 0 : 1);
     assert.match(output, /Reopening shows the latest edit/);
     assert.match(output, /A single edit survives/);
-    if (mode !== 'versioned') assert.match(output, /ReachgateFailureError/);
     if (mode === 'stale') assert.match(output, /# fail 1/);
     if (mode === 'disabled') assert.match(output, /# fail 2/);
   }
+});
+
+test('installed Stop example explores the later wait and requires normal delivery', async t => {
+  const cwd = await installedExample(t, 'PATTERNS.md');
+  writeFileSync(join(cwd, 'notifications.mjs'), `
+    export async function notify({ signal, template, recipient, deliver }) {
+      const text = await template();
+      if (signal.aborted) return;
+      const name = await recipient();
+      if (process.env.MODE === 'disabled') return;
+      if (process.env.MODE !== 'early-only' && signal.aborted) return;
+      deliver(text + ' ' + name);
+    }
+  `);
+  assert.match(exercise(cwd, 'protected', 0), /Stopping a pending notification/);
+  assert.match(exercise(cwd, 'early-only', 1), /Hello Sam/);
+  assert.match(exercise(cwd, 'disabled', 1), /never happened: sent/);
 });

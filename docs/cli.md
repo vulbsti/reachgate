@@ -12,6 +12,8 @@ Install Reachgate as a dev dependency first. Setup copies the skill and patterns
 
 Setup looks at the local test script for Vitest, Jest (including react-scripts) or `node --test`. A single recognized dependency is a hint when the script is absent. Unknown or mixed runners require checking the local instructions. Jest must be able to load ESM for `createVerifyTest(test)` from `reachgate/vitest`. An asynchronous test can also call `await assertVerified(...)` from `reachgate`.
 
+The [installed workflow](../skills/reachgate/SKILL.md) asks the agent to follow one user-visible effect through the application, interrupt pending work where the real code allows it, and check the next ordinary action. The [Stop example](../skills/reachgate/PATTERNS.md#let-stop-move-between-waits) checks both early and late interruption as well as successful delivery. Setup itself performs no source analysis.
+
 A test runner uses **its own** exit codes. Both `ReachgateFailureError` and `ReachgateIncompleteError` may give exit 1. Inspect the named test and confirm it ran. The CLI codes below apply to standalone commands.
 
 ### `reachgate report [--quiet] [--json] [-- command ...]`

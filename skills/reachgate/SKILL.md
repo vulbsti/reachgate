@@ -1,31 +1,30 @@
 ---
 name: reachgate
-description: Check overlapping async work in JavaScript and TypeScript. Use for saves, requests, streams, cancellation, retries and background work that could affect what a user sees or keeps.
+description: Investigate user-visible failures when JavaScript or TypeScript work overlaps. Use for changes that depend on pending reads, saves, retries, streams or cancellation, even if the edited handler is synchronous.
 ---
 
 # Protect a user action
 
-Read the changed code and the closest existing test. Start with the user's request. **Adding a Reachgate test is optional.** One known case, or two fixed inputs with no timing uncertainty, often need only a small ordinary test. Use Reachgate when combinations would be easy to miss. For example, a server may or may not have stored bytes before a reply was lost. In each case the user may retry, cancel during preparation, or cancel and immediately resume. Check the actual bytes, requests and visible result in each case.
+## Follow one consequence through the application
 
-## Decide what would count as a bug
+Read the changed path and the nearest test. Pick one plausible loss a user would care about. Prefer the standard application path over an unusual adapter. See [PATTERNS.md](PATTERNS.md) for examples.
 
-1. What is the user trying to do? What should they see or keep afterward?
-2. Which actions must happen in order? What can still be in flight? Check disabled buttons, debounce, cancellation, queues and other guards.
-3. What can finish late, twice, or fail **in this application**? Check the real dependency contract. See [PATTERNS.md](PATTERNS.md).
-4. What would disprove your suspicion? Look at reopened text, visible rows, or durable effects. A status flag alone rarely suffices.
-5. What ordinary action must keep working? Check it independently so a fix that simply drops work fails.
-6. Is a product decision genuinely ambiguous? Ask only when it matters, e.g. “Should Stop keep the partial answer?” Resolve test mechanics yourself.
+1. **Find the actual effect.** Where does the app finally write, send or display the result? What would prove it wrong from the receiving side? Use distinct data and read the result independently of the writer's cache.
+2. **Work backwards.** Which inputs must be ready? What earlier work can still change them? Follow helpers and callbacks between the last check and the effect. What could change during those waits? Exclude orders ruled out by the UI, a queue or the real dependency.
+3. **Exercise the risky interval.** Wait for evidence the operation started. Hold a reply, perform the allowed action, then release it. Try the last meaningful wait even if an earlier one is guarded. For cancellation distinguish queued work from running work and try a replacement when allowed.
+4. **Follow through.** Let old work settle. Check both visible and durable results, then take one ordinary next action. Can that carry a stale result forward? Check uninterrupted use too. A fix that silently drops work must fail.
 
-## Exercise the real code
+Reproduce suspected harm through real entry points with local fixtures, never live providers. Compare against the starting behavior. If the problem affects the requested change, prefer the existing mechanism that decides which work is current. Avoid redesigning unrelated behavior for a hypothetical adapter. Separate other findings and explain uncertain product choices.
 
-Reuse the application's tests and fixtures. Wrap only a mocked external boundary. Give requests distinguishable data. Reset fixtures for each run. Never hit live providers. Keep the check near related tests and confirm the normal test command discovers it.
+Leave the smallest test that catches the failure in the normal suite. Confirm the named test fails on broken behavior and passes on the fix. Tell the user what could happen, when, which test protects it and what remains unverified. Distinguish one-off experiments from lasting checks.
 
-`sim.concurrent` may start **any** task first. Keep ordered actions in **one** task. For dependent actions such as Stop after the first chunk, use a callback or a promise signalled by that event. For two independent users, separate tasks may be right. Don't assume object key order or use arbitrary sleeps.
+## When several timings are plausible
 
-**Prove you reached the intended moment.** Cancelling a queued retry tests its timer. To test work already running, wait until the retry enters a real asynchronous step. Hold its reply, cancel, then release it. Repeat with a new start before releasing the old reply if the UI or API allows it. Inspect effects after the old work finishes. A forgotten reply or a test that never started the retry can make a broken app look safe.
+A small ordinary test can cover a known order. Use Reachgate to vary **when** an action happens. Control the dependency the application actually awaits. Wrapping only the final write cannot interrupt its preparation. Reset fixtures per run. Keep ordered steps in one task. For a moving interruption use separate tasks with a signal from the first real event, as in the [Stop example](PATTERNS.md#let-stop-move-between-waits). `sim.concurrent` can start any task first.
 
 Example for an editor whose synchronous `edit` starts a background save. Replace the fixture imports with the project's own. Each run starts with an empty document. Reads on reopen bypass the editor cache.
 
+<!-- prettier-ignore -->
 ```js
 import assert from 'node:assert/strict';
 import { verifyTest } from 'reachgate/node-test';
@@ -58,11 +57,7 @@ If calls return promises, start them in order, then await both together when the
 
 For Vitest or ESM-capable Jest use `import { createVerifyTest } from 'reachgate/vitest'` and `const verifyTest = createVerifyTest(test)` with the runner's own `test`. Or use `await assertVerified(name, fn)` from `reachgate` in an async test. If the runner cannot load ESM, keep an ordinary regression test and disclose the limit. Avoid changing production architecture just to load a test.
 
-## Investigate a failure before changing the app
-
-- Walk the sequence through real application entry points. Could each action happen then? Would the dependency really allow that effect? Did a user lose something?
-- Try the same sequence without the simulator, e.g. delay two native promises and complete the second first. A replay checks repeatability under the same assumptions. It cannot validate those assumptions.
-- If the order is impossible or the mock wrong, fix the check. Describe unresolved suspicions as such. For a confirmed bug, show failure before the fix, rerun fresh exploration afterward and check ordinary use. Keep the test capable of catching the old bug.
+A replay only checks repeatability under the same assumptions. Confirm the sequence without the simulator. Correct impossible orders in the test. After a fix, rerun fresh exploration.
 
 ## Read the result
 
@@ -71,10 +66,6 @@ For Vitest or ESM-capable Jest use `import { createVerifyTest } from 'reachgate/
 - **`reachgate diff --base main`** exit 1 means behavior changed. Inspect the changes, especially on refactors. Preserve intentional fixes. **`reachgate replay`** exit 0 means the failure reproduced.
 
 For an overview, `npx reachgate report --quiet` runs the test script again. Use `npx reachgate report -- npm run test:unit` for a non-default command. This can replace a duplicate suite run. The report includes named adapter assertions and standalone `run` checks. It cannot see ordinary tests or files the runner never loads. Add short `assumptions: ['...']` for important mock guarantees and `gaps: ['...']` for known untested behavior in the third argument to `verifyTest`. A declared gap makes the report incomplete while leaving the project's assertion unchanged.
-
-If a failing test predates your change, compare with the starting behavior. Preserve the check. Respect the scope of the request and explain any impact you leave unresolved.
-
-Leave the smallest test that still catches the consequential failure in the ordinary suite. If you replace a temporary Reachgate check with an ordinary test, reintroduce the old bug locally to confirm the replacement catches it. Restore the fix and rerun. Distinguish one-off experiments from lasting checks in your reply. Tell the user the trigger, consequence, fix, test location and remaining limits in ordinary language.
 
 ## API reminders
 
