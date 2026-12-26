@@ -44,6 +44,7 @@ export interface SimHandle {
   fetch<F extends (...args: any[]) => any>(handler: F, opts?: Omit<WrapFunctionOptions, 'formatArgs'>): (...args: Parameters<F>) => Promise<Awaited<ReturnType<F>>>;
   stream<T>(iterable: AsyncIterable<T>, opts?: { name?: string; faults?: FaultKind[]; twoPhase?: boolean }): AsyncIterable<T>;
   choice<T>(label: string, options: readonly T[]): T;
+  /** Record an observation. Non-string values and lookalike text have different outcome keys. */
   observe(label: unknown): string;
   outcome(label: unknown): void;
   expectOutcome<T>(actual: T, allowed: readonly T[]): void;
@@ -53,6 +54,10 @@ export interface SimHandle {
 }
 
 export interface VerifyOptions {
+  /** Dependency or environment assumptions to show with this check in reachgate report. */
+  assumptions?: readonly string[];
+  /** Explicitly unverified behavior. Marks the report incomplete without changing the assertion. */
+  gaps?: readonly string[];
   maxPreemptions?: number;
   maxSchedules?: number;
   maxFaultsPerRun?: number;
@@ -63,7 +68,8 @@ export interface VerifyOptions {
   shrinkTasks?: boolean;
   verifyDeterminism?: boolean;
   checkMissingOutcomes?: boolean;
-  expectOutcomes?: string[];
+  /** Raw expected values, compared using the same keys as sim.outcome(). */
+  expectOutcomes?: readonly unknown[];
   replay?: string | SemanticSchedule;
   cwd?: string;
   ignoreCoverage?: string[];

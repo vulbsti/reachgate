@@ -1,17 +1,18 @@
 # Verification
 
-Every core guarantee of reachgate 0.2.0 mapped directly to automated tests and benchmarks.
+## Release checks
 
-## Test & lint status
-
-- `npm test` (`node --test test/*.test.mjs`): **35 tests passing**
-- `npm run lint` (`eslint .`): **clean**
-- `npm run bench` (`node bench/run.mjs`): **9 CLI benchmark rows generated** in [docs/benchmarks.md](docs/benchmarks.md)
+- Run `npm test` and `npm run lint`. On 2026-12-26 all 43 tests passed on Node 22.23.2 and 26.9.0. Node 20.20.2 passed 42 with the expected native TypeScript skip.
+- Run `npm run bench` for the [nine CLI cases](docs/benchmarks.md). These timings describe small examples.
+- [Agent trials](docs/evaluation/results.md) measure application behavior and effort separately. The evaluation projects have their own dependencies and are outside this suite.
 
 ## Claims → Evidence
 
 | Claim | Evidence |
 | --- | --- |
+| Setup respects the project runner, and ordered autosave checks catch both lost writes and disabled saving | [Workflow tests](test/workflow.test.mjs), [CLI setup test](test/cli.test.mjs) |
+| Behavior reports use fresh records and expose observed skips, failures, retries, replays, explicit gaps and incomplete runs | [Report tests](test/behavior-report.test.mjs) |
+| A boolean, number, null or object cannot meet an expectation for its text representation | [Outcome and diff regressions](test/diff.test.mjs) |
 | Exact bounded exploration with zero unsafe pruning | `test/core.test.mjs`: *exact exploration checks all 4 of 4 independent sim.choice combinations* |
 | Unmeasured execution (budget cap, unsettled calls, uncontrolled waits, 0-yield `sim.concurrent` blocks, non-determinism) returns `INCOMPLETE` (exit 3), never `PASS` | `test/core.test.mjs`: *hitting maxSchedules returns INCOMPLETE*, *abandoned unsettled async call returns INCOMPLETE*, *completeness: repeated unsettled call, direct replay unsettled call, and mixed controlled/uncontrolled concurrent blocks all return INCOMPLETE*, *double-replay determinism check catches hidden external state honestly*; `test/cli.test.mjs`: `--max-schedules 1` exits 3 |
 | Unified operation identity keeps semantic replay intact across reordered `Promise.all` requests, distinct long choices, and strict check lookup / error matching | `test/core.test.mjs`: *unified op identity: reordered Promise.all requests preserve semantic replay & long choice options do not collide*, *diagnoseFailure distinguishes sim.fetch bodies and replay preserves captureGlobals + rejects early crash / error mismatch*; `test/cli.test.mjs`: *CLI replay rejects renamed checks and flags different failure errors* |

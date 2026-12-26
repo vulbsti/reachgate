@@ -4,6 +4,7 @@
 //   import { createVerifyTest } from 'reachgate/vitest';
 //   const verify = createVerifyTest(test);
 //   verify('checkout handles concurrent pay + webhook', async (sim) => { ... });
+import { registerCheck } from './behavior-report.mjs';
 import { assertVerified } from './verify.mjs';
 
 export function createVerifyTest(runnerTest) {
@@ -11,8 +12,9 @@ export function createVerifyTest(runnerTest) {
     throw new TypeError('createVerifyTest(test) expects your test runner function (e.g. Vitest `test` or `it`)');
   }
   return function verifyTest(name, fn, options = {}) {
+    const finish = registerCheck(name, options, verifyTest);
     return runnerTest(name, async () => {
-      await assertVerified(name, fn, options);
+      await assertVerified(name, fn, options, finish);
     });
   };
 }

@@ -1,5 +1,6 @@
 // Primary developer API: verify(), assertVerified(), defineCheck(), defineSuite().
 import { exploreSchedules, replaySchedule, collectCompletenessGaps } from './explore.mjs';
+import { registerCheck } from './behavior-report.mjs';
 import { formatResult, encodeSchedule, decodeSchedule } from './report.mjs';
 
 function callerFilePath() {
@@ -82,8 +83,9 @@ export async function verify(name, fn, options = {}) {
  * Run `verify(name, fn, options)` and throw a formatted Error if the verdict is not PASS.
  * Drop directly inside Vitest, Jest, or node:test!
  */
-export async function assertVerified(name, fn, options = {}) {
+export async function assertVerified(name, fn, options = {}, finish = registerCheck(name, options, assertVerified)) {
   const res = await verify(name, fn, options);
+  finish?.(res);
   if (res.verdict !== 'pass') {
     const err = new Error('\n' + res.text);
     err.name = res.verdict === 'incomplete' ? 'ReachgateIncompleteError' : 'ReachgateFailureError';

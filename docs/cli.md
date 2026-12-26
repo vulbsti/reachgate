@@ -14,9 +14,37 @@ Setup looks at the local test script for Vitest, Jest (including react-scripts) 
 
 A test runner uses **its own** exit codes. Both `ReachgateFailureError` and `ReachgateIncompleteError` may give exit 1. Inspect the named test and confirm it ran. The CLI codes below apply to standalone commands.
 
+### `reachgate report [--quiet] [--json] [-- command ...]`
+
+**Runs code in the current project.** The default is the local package's test script using the detected package manager. For a detected Vitest or Jest script, the default sets `CI=true` when unset to avoid automatic watch mode. Use a trusted project and a command that exits after one run. If there is no test script, specify a command after `--`. An explicit command inherits your existing CI setting and receives its arguments without shell expansion by Reachgate.
+
+```sh
+npx reachgate report
+npx reachgate report --quiet -- node --test
+npx reachgate report --json -- npm run test:unit
+npx reachgate report -- npx reachgate run checks.mjs
+```
+
+Only `verifyTest`, `createVerifyTest(test)`, `assertVerified` and standalone `reachgate run` emit check records. Unasserted `verify()` calls, ordinary tests and files the runner never loads are outside the list. A registered adapter check that never executes is incomplete. Use descriptive names. Pass optional notes in the usual check options.
+
+```js
+verifyTest('Reopening keeps the latest edit', checkEditor, {
+  assumptions: ['Storage rejects writes with an older revision.'],
+  gaps: ['No test yet for editing while offline.'],
+});
+```
+
+Each invocation collects fresh records from its test processes in a temporary directory and removes it on normal exit. It never reads old `.reachgate/report.json` files. Rows include the test location when available, combinations tried, bounds and any declared assumptions or gaps. A failed check includes a short problem description. Test output goes to stderr. `--quiet` hides child output, including diagnostic logs. `--json` emits `verdict`, `runnerExitCode` and `checks` on stdout.
+
+- A failed check yields exit 1 even if the runner swallows it.
+- No checks, a skipped registration, an unfinished check, a successful single replay or an explicit gap yields exit 3 in the absence of a failed check. Gaps leave the original assertion and the project's normal test exit code unchanged.
+- Otherwise, a nonzero test command yields exit 1. Exit 0 requires at least one observed pass and a successful command. This says nothing about missing files or undeclared requirements.
+
 ### `reachgate run [file]`
 
 Runs every check exported by `[file]` (or `checks` in `reachgate.config.json`). Supports `.mjs`, `.js`, `.cjs`, and `.ts`/`.mts` (Node 22.6+). Append `#exportName` to run a specific named export (`examples/checkout-race/checks.mjs#fixed`).
+
+Use strings or plain JSON data for observations. A boolean `false` appears as `value:false` and the text `"false"` appears as `false`. Labels starting with `value:` or `string:` gain a `string:` prefix. Supply the original values to `sim.expectOutcome` and the `expectOutcomes` option.
 
 Writes:
 - `.reachgate/report.json` — machine-readable verdicts, schedules run, coverage, and failure traces.
@@ -72,7 +100,7 @@ Scaffolds `reachgate.checks.mjs` (or `reachgate.checks.ts` with `--ts`) and `rea
 | `--config FILE` | `reachgate.config.json` | Config file path |
 | `--filter TEXT` | none | Only run checks whose name contains `TEXT` (case-insensitive) |
 | `--json` | off | Print JSON report to stdout |
-| `--quiet` | off | Omit report path footer |
+| `--quiet` | off | Omit report path footer, or suppress test output for `report` |
 | `--force` | off | Overwrite existing files in `init` |
 
 ## Exit codes
@@ -80,6 +108,6 @@ Scaffolds `reachgate.checks.mjs` (or `reachgate.checks.ts` with `--ts`) and `rea
 | Code | Verdict | Meaning |
 | --- | --- | --- |
 | `0` | `PASS` | All checks passed within stated bounds (or `replay` reproduced the failure) |
-| `1` | `FAIL` | Failed check, expected outcome unreachable, or behavioral regression in `diff` (or `replay` did not reproduce) |
+| `1` | `FAIL` | Failed check, failed test command in `report`, unreachable outcome, behavior change in `diff` or clean replay without the failure |
 | `2` | `USAGE` | Invalid flag, unknown command, or missing config/file |
-| `3` | `INCOMPLETE` | Budget hit (`maxSchedules`), abandoned unsettled async call, non-deterministic code, replay diverged, or load error |
+| `3` | `INCOMPLETE` | Budget hit (`maxSchedules`), abandoned unsettled async call, non-deterministic code, replay diverged, load error, or missing evidence in `report` as described above |

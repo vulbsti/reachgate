@@ -2,6 +2,13 @@
 
 All notable changes to reachgate are documented here.
 
+## Unreleased
+
+- `reachgate setup` installs agent guidance, including how to keep user actions in order and check a suspected failure independently.
+- `reachgate report` runs the current suite and lists named checks, their sources and optional assumptions and gaps. No saved results are reused.
+- Outcome comparisons distinguish JSON values from similarly formatted strings, including `false` and `"false"`. Reports use `value:` for non-string values and escape string labels starting with `value:` or `string:` with a leading `string:`. Pass raw values to `expectOutcomes`.
+- Concurrent tasks can start in either order. Synchronous actions and queued work from background calls participate in exploration. `sim.stream` controls pulls from an async iterable. Recheck any existing test that assumes object key order.
+
 ## [0.2.0] - 2026-12-14
 
 Complete architectural rewrite from synchronous JSON state-machine exploration to a **compiler-style async race, fault, and behavioral diff verifier** for JavaScript & TypeScript:

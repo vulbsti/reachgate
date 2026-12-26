@@ -1,6 +1,6 @@
 # Architecture
 
-`reachgate` is a zero-dependency Node.js ESM library and CLI structured in four layers:
+`reachgate` is a zero-dependency Node.js ESM library and CLI.
 
 | Module | Job |
 | --- | --- |
@@ -11,8 +11,11 @@
 | `src/export-test.mjs` | Generates executable `node:test` or Vitest replay regression tests (default) or explicit failing zero-`reachgate` scaffolds (`--standalone`), Node 20+ compatible. |
 | `src/trace-html.mjs` | Renders self-contained interactive concurrent-swimlane HTML trace viewers (`.reachgate/trace.html`). |
 | `src/report.mjs` | Plain-English formatters, Markdown/JSON reports, semantic replay tokens, and exit codes. |
+| `src/behavior-report.mjs` | Runs a project's test command, collects this run's named assertions from test workers and renders the behavior summary. |
 | `src/verify.mjs`, `src/node-test.mjs`, `src/vitest.mjs` | Public `verify()`, `assertVerified()`, `defineSuite()`, `node:test` and Vitest adapters. |
-| `src/load.mjs`, `src/cli.mjs` | Native JS/TS check loader and CLI (`run`, `diff`, `replay`, `export-test`, `init`). |
+| `src/load.mjs`, `src/cli.mjs` | Native JS/TS check loader and CLI (`setup`, `report`, `run`, `diff`, `replay`, `export-test`, `init`). |
+
+The [behavior report](cli.md) gives worker processes a temporary directory for one invocation. Adapters register a pending record at test declaration, then replace it with their result. A skipped adapter test leaves the pending record. Direct calls to `assertVerified` register when invoked. A retry creates another result so it cannot erase the failure. There is no historical database or source scan. If a runner never loads a file, the report cannot know it exists.
 
 ## Key engineering choices
 
