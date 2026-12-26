@@ -8,9 +8,13 @@ reachgate <command> [options]
 
 ### `reachgate setup`
 
-Install Reachgate as a dev dependency first. Setup copies the skill and patterns to `.claude/skills/reachgate/` when `.claude/` exists, otherwise to `.agents/skills/reachgate/`. It updates a managed section in existing `AGENTS.md` and `CLAUDE.md` files, creating `AGENTS.md` if neither exists. Rerun after upgrading to refresh the copies. It does not change dependencies, add tests or run the suite.
+Run `npx github:vulbsti/reachgate setup` from the project root to install just the instructions. If the project already has Reachgate, use `npx reachgate setup` to match the installed version. Setup copies the skill and patterns to `.claude/skills/reachgate/` when `.claude/` exists, otherwise to `.agents/skills/reachgate/`. It updates a managed section in existing `AGENTS.md` and `CLAUDE.md` files, creating `AGENTS.md` if neither exists. Rerun to refresh the copies. It does not change dependencies, add tests or run the suite.
+
+Ordinary tests need no Reachgate dependency. For tests that import the scheduler, install it in the package that runs those tests with `npm install -D github:vulbsti/reachgate` or your package manager's equivalent.
 
 Setup looks at the local test script for Vitest, Jest (including react-scripts) or `node --test`. A single recognized dependency is a hint when the script is absent. Unknown or mixed runners require checking the local instructions. Jest must be able to load ESM for `createVerifyTest(test)` from `reachgate/vitest`. An asynchronous test can also call `await assertVerified(...)` from `reachgate`.
+
+The [installed workflow](../skills/reachgate/SKILL.md) asks the agent to follow one user-visible effect through the application, interrupt pending work where the real code allows it, and check the next ordinary action. The [Stop example](../skills/reachgate/PATTERNS.md#let-stop-move-between-waits) checks both early and late interruption as well as successful delivery. Setup itself performs no source analysis.
 
 A test runner uses **its own** exit codes. Both `ReachgateFailureError` and `ReachgateIncompleteError` may give exit 1. Inspect the named test and confirm it ran. The CLI codes below apply to standalone commands.
 
@@ -35,6 +39,14 @@ verifyTest('Reopening keeps the latest edit', checkEditor, {
 ```
 
 Each invocation collects fresh records from its test processes in a temporary directory and removes it on normal exit. It never reads old `.reachgate/report.json` files. Rows include the test location when available, combinations tried, bounds and any declared assumptions or gaps. A failed check includes a short problem description. Test output goes to stderr. `--quiet` hides child output, including diagnostic logs. `--json` emits `verdict`, `runnerExitCode` and `checks` on stdout.
+
+`varied` lists the kinds of alternative actually tried in a search. Find it on the `verify()` result, each `run --json` result and each completed `report --json` check.
+
+- `choice` means the check selected an alternative from `sim.choice`. These can be inputs or explicitly scripted orders.
+- `schedule` means the scheduler tried another execution order among ready tasks, operations or timers.
+- `fault` means a simulated failure was injected.
+
+Limits, alternatives still waiting in the queue and single replays do not count. A single path can be useful. To establish that an action actually ran during a specific wait, record the phase and require it with `sim.expectOutcome` as in the [Stop example](../skills/reachgate/PATTERNS.md#let-stop-move-between-waits).
 
 - A failed check yields exit 1 even if the runner swallows it.
 - No checks, a skipped registration, an unfinished check, a successful single replay or an explicit gap yields exit 3 in the absence of a failed check. Gaps leave the original assertion and the project's normal test exit code unchanged.

@@ -4,8 +4,9 @@ All notable changes to reachgate are documented here.
 
 ## Unreleased
 
-- `reachgate setup` installs agent guidance, including how to keep user actions in order and check a suspected failure independently.
+- `reachgate setup` installs agent guidance for tracing a user-visible result through pending operations and checking what survives the next action.
 - `reachgate report` runs the current suite and lists named checks, their sources and optional assumptions and gaps. No saved results are reused.
+- `verify`, `run` and `report` distinguish alternatives actually tried (`varied`) from the configured limits. A single replay no longer describes a full search.
 - Outcome comparisons distinguish JSON values from similarly formatted strings, including `false` and `"false"`. Reports use `value:` for non-string values and escape string labels starting with `value:` or `string:` with a leading `string:`. Pass raw values to `expectOutcomes`.
 - Concurrent tasks can start in either order. Synchronous actions and queued work from background calls participate in exploration. `sim.stream` controls pulls from an async iterable. Recheck any existing test that assumes object key order.
 

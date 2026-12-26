@@ -8,7 +8,7 @@ Give a fresh coding agent one ordinary feature request on an unfamiliar project.
 
 Use a separate, empty directory per participant. Keep this evaluation directory, other agents' work and checks out of their projects. Give everyone the same model and permissions. No hints, live services, technical coaching, changes to the grader to accommodate an implementation, or scoring by number of tests. Record ordinary requests that are blocked or unclear.
 
-See the [December results and limitations](results.md) and [per-session usage](usage.csv). The example below can be run without a coding agent.
+See the [initial results and limitations](results.md), [per-session usage](usage.csv) and [follow-up discovery trials](discovery.md). The example below can be run without a coding agent.
 
 ## Reproduce the upload bug
 
@@ -63,6 +63,8 @@ node docs/evaluation/grade.mjs "$task" "$trial/A"
 The commands above use the package and guidance in your working tree. To use the December inputs, run preparation and `arm.mjs` from a copy of commit `dce0292` and pack the code from `c92335e`. Generate new submissions. The public repository contains the protocol, prompts, checks, observations and usage. It does not include individual application trees or private agent logs.
 
 For a separate installation check, use `setup` in place of `C` with the current `arm.mjs`. This installs the tarball and runs its setup command without B's extra instructions. Use `handoffShell` plus the ordinary feature request so nobody tells the agent to test. This changes two inputs and should be reported separately.
+
+To try instructions alone, prepare A and run `npx --package="$trial/$pkg" reachgate setup` in that copy before handing it to the agent. Check that the manifest and lockfile are unchanged. Keep this condition separate from an installed library.
 
 ## What counts
 

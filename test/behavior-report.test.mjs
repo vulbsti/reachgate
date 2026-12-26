@@ -40,6 +40,7 @@ createVerifyTest(test)('Loading still works', sim => { sim.choice('tab', [1, 2])
     ['Loading still works', 'load.test.mjs:4', 2], ['Newer edit survives', 'save.test.mjs:2', 2],
   ]);
   assert.deepEqual(json.checks[1].assumptions, ['A versioned server']);
+  assert.deepEqual(json.checks[1].varied, ['choice']);
   write('save.test.mjs', '');
   write('load.test.mjs', '');
   const empty = report('--quiet');
@@ -61,6 +62,7 @@ test('ordinary', async () => { await assertVerified('Normal save', body, {covera
   const skipped = run();
   assert.equal(skipped.status, 3);
   assert.match(skipped.stdout, /PASS {2}Normal save/);
+  assert.match(skipped.stdout, /Varied explicit choices$/m);
   assert.match(skipped.stdout, /INCOMPLETE {2}Switch document/);
   assert.match(skipped.stdout, /Registered but did not finish/);
   write('behavior.test.mjs', common + "createVerifyTest(test)('Switch document', body, {gaps: ['Offline writes']});");
@@ -88,6 +90,7 @@ verifyTest('save', sim => { ${body} }, ${options});`);
     const json = JSON.parse(result.stdout);
     assert.equal(json.runnerExitCode, options.includes('replay') ? 0 : 1);
     assert.equal(json.checks[0].verdict, code === 1 ? 'fail' : 'incomplete');
+    assert.deepEqual(json.checks[0].varied, []);
     if (code === 1) assert.equal(json.checks[0].problem, 'lost edit');
   }
 });

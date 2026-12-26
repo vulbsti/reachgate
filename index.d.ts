@@ -47,12 +47,14 @@ export interface SimHandle {
   /** Record an observation. Non-string values and lookalike text have different outcome keys. */
   observe(label: unknown): string;
   outcome(label: unknown): void;
+  /** Require membership now and every listed outcome across exploration, e.g. both interruption points and ordinary completion. */
   expectOutcome<T>(actual: T, allowed: readonly T[]): void;
   store<T extends Record<string, any> = Record<string, any>>(initial?: T, opts?: { name?: string }): SimStore<T>;
   service<T extends Record<string, any>>(impl: T, opts?: WrapServiceOptions): T;
   concurrent(tasks: Record<string, () => Promise<any> | any> | Array<() => Promise<any> | any>): Promise<any[]>;
 }
 
+/** Options for checks that import Reachgate. The setup command only installs agent instructions. */
 export interface VerifyOptions {
   /** Dependency or environment assumptions to show with this check in reachgate report. */
   assumptions?: readonly string[];
@@ -141,6 +143,8 @@ export interface VerifyResult {
   diverged: boolean;
   errorMismatch: { expected: string; actual: string } | null;
   schedulesRun: number;
+  /** Kinds of alternative actually tried during search. A single replay tries no alternatives. */
+  varied: SemanticStep['kind'][];
   maxPreemptions: number;
   maxFaultsPerRun: number;
   exhaustive: boolean;

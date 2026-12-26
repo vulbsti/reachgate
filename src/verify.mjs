@@ -52,6 +52,7 @@ export async function verify(name, fn, options = {}) {
       ok: verdict === 'pass',
       verdict,
       schedulesRun: 1,
+      varied: [],
       maxPreemptions: run.preemptions,
       maxFaultsPerRun: mergedOpts.maxFaultsPerRun ?? 2,
       exhaustive: false,

@@ -25,7 +25,7 @@ export const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8
 const HELP = `reachgate ${VERSION}: compiler-style async race & behavioral verifier for JS/TS.
 
 Usage:
-  reachgate setup                               integrate reachgate into an existing repo & coding-agent workflow
+  reachgate setup                               install agent instructions without changing project dependencies
   reachgate report      [-- command ...]        run project tests and summarize observed behavior checks
   reachgate run         [file]                  run async verification checks, write .reachgate/ reports & trace.html
   reachgate diff        --base <ref> [file]     compare behavior between git <ref> and working tree
@@ -368,7 +368,7 @@ function detectProject(cwd) {
 function upsertManagedSection(filePath, section) {
   const start = '<!-- reachgate:start -->';
   const end = '<!-- reachgate:end -->';
-  const block = `${start}\n${section.trim()}\n${end}`;
+  const block = `${start}\n\n${section.trim()}\n\n${end}`;
   if (!existsSync(filePath)) {
     writeFileSync(filePath, `${block}\n`);
     return 'created';
@@ -405,12 +405,14 @@ function runSetup(cwd, say) {
   const section = [
     '## Async verification (reachgate)',
     '',
-    `For changes where requests, edits, retries, cancellation or streams can overlap, read \`${skillRelDir}/SKILL.md\` and \`${skillRelDir}/PATTERNS.md\`.`,
-    '- Identify what the user must see or keep. Test ordinary use too. For cancellation, distinguish work still queued from work already started. Wait for evidence it started, cancel, then let it finish late. If the user can start again, check that case too.',
-    '- A focused ordinary test is enough for a single known case. Use Reachgate when combinations of timing and failures would be easy to miss.',
-    `- Reuse existing fixtures. For Reachgate checks, ${adapter}`,
-    `- Keep user actions in their real order. Confirm suspected harm independently when practical. Leave the regression in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'} and confirm it runs. Preserve important cases from temporary experiments.`,
-    '- A runner can fail for a broken check or incomplete verification. Explain the consequence, which test protects it, any one-off checks and remaining gaps in plain language.',
+    `When a change touches work that can overlap, including background work, read \`${skillRelDir}/SKILL.md\`.`,
+    '',
+    '- Trace one user action to its final effect. Check waits inside helpers, including preparation before a queue or guard. Can a quick second action overtake a slow first one?',
+    '- Use local fixtures for external clients. Unexpected calls should fail locally.',
+    '- Try the action with earlier work pending. Let it finish, then try the next ordinary action. Check what users see and what they keep. Confirm harm independently before fixing it.',
+    '- Reuse existing guards. Report unrelated issues separately. Prefer an ordinary test for a known order.',
+    `- When several timings matter and Reachgate is installed in the test package, ${adapter}`,
+    `- Keep the smallest check that catches the problem. Confirm it runs in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'}. Explain the consequence, test location and remaining limits in plain language.`,
   ].join('\n');
 
   const agentFiles = [];
@@ -464,6 +466,7 @@ function sanitizeResult(r) {
     verdict: r.verdict,
     ok: r.ok,
     schedulesRun: r.schedulesRun,
+    varied: r.varied,
     exhaustive: r.exhaustive,
     stoppedBy: r.stoppedBy,
     incompleteReasons: r.incompleteReasons,

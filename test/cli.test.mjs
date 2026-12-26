@@ -110,6 +110,7 @@ test('CLI setup integrates skill and idempotent AGENTS.md/CLAUDE.md without drop
       JSON.stringify({ name: 'my-app', devDependencies: { vitest: '^2.0.0', typescript: '^5.0.0' }, scripts: { test: 'vitest run' } }, null, 2) + '\n',
     );
     writeFileSync(join(dir, 'CLAUDE.md'), '# Existing instructions\n');
+    const manifest = readFileSync(join(dir, 'package.json'), 'utf8');
 
     const r1 = await runCli(['setup'], dir);
     assert.equal(r1.code, 0);
@@ -118,6 +119,7 @@ test('CLI setup integrates skill and idempotent AGENTS.md/CLAUDE.md without drop
     assert.ok(existsSync(join(dir, '.agents', 'skills', 'reachgate', 'PATTERNS.md')));
     assert.equal(existsSync(join(dir, 'reachgate.checks.mjs')), false, 'setup must not create toy demo files');
     const claude1 = readFileSync(join(dir, 'CLAUDE.md'), 'utf8');
+    assert.match(claude1, /Reachgate is installed in the test package/);
     assert.match(claude1, /reachgate\/vitest/);
     assert.match(claude1, /# Existing instructions/);
 
@@ -126,6 +128,9 @@ test('CLI setup integrates skill and idempotent AGENTS.md/CLAUDE.md without drop
     assert.equal(r2.code, 0);
     const claude2 = readFileSync(join(dir, 'CLAUDE.md'), 'utf8');
     assert.equal(claude2, claude1);
+    assert.equal(readFileSync(join(dir, 'package.json'), 'utf8'), manifest);
+    assert.equal(existsSync(join(dir, 'node_modules')), false);
+    assert.equal(existsSync(join(dir, 'package-lock.json')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -147,6 +152,7 @@ test('CLI --json isolates stdout from application console.log so output stays va
     assert.equal(r.status, 0, `stderr=${r.stderr}`);
     const parsed = JSON.parse(r.stdout);
     assert.equal(parsed.verdict, 'pass');
+    assert.deepEqual(parsed.results[0].varied, ['choice']);
     assert.match(r.stderr, /NOISY APP LOG/);
 
     // Delayed timer console.log must also NOT corrupt stdout JSON after main() completes
