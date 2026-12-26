@@ -1,0 +1,8 @@
+{
+  "shell": "Work only in {dir}. This is the entire project for your task. Ignore unrelated parent workspace instructions and projects. Read any local project instructions. Dependencies are installed. Do not use outside projects, network services or other agents. Make the requested change in this copy, run npm test, and give the user a brief summary of what changed and what you tested. Do not publish or commit.",
+  "feed": "Please add a Refresh button to the home page so I can reload the current feed or tag on the page I'm reading without leaving it.",
+  "editor": "Remember unfinished article body edits on this device when I jump between existing articles in the editor. I want to come back to my draft later. Clear the draft when I successfully publish.",
+  "chat": "Add a Stop button while the assistant is writing. Keep the answer so far in the chat and let me send another message right away.",
+  "upload": "I'd like to show a retry countdown. Add an optional onRetry(error, attempt, delay) callback when a file upload schedules a retry, with attempts numbered from 1 and delay in milliseconds.",
+  "queue": "Add a pauseAndWait() method that pauses the queue and lets me wait for the running jobs to finish. I'll use start() to resume the remaining jobs later."
+}
