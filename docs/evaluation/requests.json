@@ -4,5 +4,7 @@
   "editor": "Remember unfinished article body edits on this device when I jump between existing articles in the editor. I want to come back to my draft later. Clear the draft when I successfully publish.",
   "chat": "Add a Stop button while the assistant is writing. Keep the answer so far in the chat and let me send another message right away.",
   "upload": "I'd like to show a retry countdown. Add an optional onRetry(error, attempt, delay) callback when a file upload schedules a retry, with attempts numbered from 1 and delay in milliseconds.",
-  "queue": "Add a pauseAndWait() method that pauses the queue and lets me wait for the running jobs to finish. I'll use start() to resume the remaining jobs later."
+  "queue": "Add a pauseAndWait() method that pauses the queue and lets me wait for the running jobs to finish. I'll use start() to resume the remaining jobs later.",
+  "handoffShell": "Work only in {dir}. That folder is the project's root. Dependencies are installed. Do not use other projects, online services or other agents. Do not publish or commit.",
+  "handoff": "Please move the home page Refresh button into its own component and add a tooltip saying 'Reload this page of articles'. Keep how it works the same. Briefly tell me what changed."
 }

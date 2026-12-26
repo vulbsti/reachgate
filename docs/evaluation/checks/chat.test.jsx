@@ -6,12 +6,12 @@ import Assistant from './components/assistant';
 import store from './stores/useConversationStore';
 import { handleTool } from './lib/tools/tools-handling';
 
-vi.mock('./lib/tools/tools-handling', () => ({ handleTool: vi.fn() }));
+vi.mock('./lib/tools/tools-handling', async original => ({ handleTool: vi.fn((await original()).handleTool) }));
 // No code highlighting or provider calls are under test.
 vi.mock('./components/tool-call', () => ({ default: ({toolCall}) => <span>{toolCall.output}</span> }));
 
 const host = document.createElement('div');
-let root, turns;
+let root, turns, finishJoke;
 const step = run => act(async () => {
   run();
   await new Promise(resolve => setImmediate(resolve));
@@ -37,7 +37,13 @@ beforeEach(async () => {
   Element.prototype.scrollIntoView = () => {};
   store.getState().resetConversation();
   store.getState().setAssistantLoading(false);
-  vi.stubGlobal('fetch', async (url, { signal, body }) => {
+  vi.stubGlobal('fetch', async (url, { signal, body } = {}) => {
+    if (url === '/api/functions/get_joke') {
+      return new Promise((resolve, reject) => {
+        finishJoke = () => resolve(Response.json({joke: 'obsolete'}));
+        signal?.addEventListener('abort', () => reject(signal.reason));
+      });
+    }
     expect(url).toBe('/api/turn_response');
     let controller, closed = false;
     const stream = new ReadableStream({
@@ -100,23 +106,28 @@ test('stop keeps partial text and an immediate follow-up stays usable', async ()
   expect(host.textContent).not.toContain('obsolete');
 });
 
-test('an old tool finishing after Stop cannot create a third request or replace the next answer', async () => {
+test.each(['built-in', 'ignores cancellation'])('a late tool cannot replace the next answer (%s)', async kind => {
   let release;
-  handleTool.mockImplementationOnce(() => new Promise(r => { release = r; }));
+  finishJoke = undefined;
+  if (kind === 'ignores cancellation') handleTool.mockImplementationOnce(() => new Promise(r => { release = r; }));
   const first = await send('first question');
-  const item = { type: 'function_call', id: 'tool', call_id: 'call', name: 'get_weather', arguments: '{}' };
+  const item = { type: 'function_call', id: 'tool', call_id: 'call', name: 'get_joke', arguments: '{}' };
   await step(() => {
     first.begin();
     first.write('looking');
     first.emit('response.output_item.added', {item});
     first.emit('response.output_item.done', {item});
   });
+  if (kind === 'built-in') release = finishJoke;
   expect(release).toBeTypeOf('function');
   await stop();
   const second = await send('next question');
   expect(turns).toHaveLength(2);
   await step(() => { second.begin(); second.write('second'); });
   await step(() => release('obsolete'));
+  // A later chunk can repaint the correct screen and hide a lost reply between chunks.
+  expect(host.textContent).toMatch(/looking.*next question.*second/s);
+  expect(host.textContent).not.toContain('obsolete');
   await step(() => { second.write(' answer'); second.finish('second answer'); });
   expect(turns).toHaveLength(2);
   expect(host.textContent).toMatch(/looking.*next question.*second answer/s);

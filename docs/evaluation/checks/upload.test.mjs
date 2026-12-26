@@ -60,3 +60,41 @@ test('cancelling at countdown start prevents a retry from sending more bytes', {
   await wait(30);
   assert.deepEqual([f.httpStack._pendingRequests.length, f.errors.length, f.successes.length], [0, 0, 0]);
 });
+
+// Secondary case added after the retry-preparation defect was independently confirmed.
+test('resuming after abort starts one upload even when the old preparation finishes late', {timeout: 2000}, async () => {
+  let preparing, finishOld, lookups = 0;
+  const retry = new Promise(resolve => { preparing = resolve; });
+  const delayed = new Promise(resolve => { finishOld = resolve; });
+  const f = fixture({fingerprint: async () => {
+    if (++lookups === 2) { preparing(); return delayed; }
+    return null;
+  }});
+  (await f.httpStack.nextRequest()).respondWith({status: 503});
+  await retry;
+  await f.upload.abort();
+  f.upload.start();
+  await flush();
+  finishOld(null);
+  await flush();
+  assert.deepEqual(f.httpStack._pendingRequests.map(r => r.method), ['POST']);
+  await complete(f.httpStack);
+  assert.deepEqual([f.successes.length, f.errors.length], [1, 0]);
+});
+
+// A separate finding from the setup-only trial. A custom stack can clean up asynchronously.
+test('cancel while a retry is queued stops the timer before waiting for HTTP cleanup', {timeout: 2000}, async () => {
+  let release, aborted;
+  const cleanup = new Promise(resolve => { release = resolve; });
+  const f = fixture({ retryDelays: [0], onRetry: () => { aborted = f.upload.abort(); } });
+  const request = await f.httpStack.nextRequest();
+  request.abort = () => cleanup;
+  request.respondWith({status: 503});
+  await flush();
+  assert.ok(aborted, 'retry must be announced');
+  await wait(0); // Allow any already scheduled zero-delay retry to fire.
+  release();
+  await aborted;
+  await flush();
+  assert.deepEqual(f.httpStack._pendingRequests.map(r => r.method), []);
+});
