@@ -326,20 +326,25 @@ function runExportTest(pos, flags, cwd, say) {
 }
 
 function detectProject(cwd) {
-  let pkg = null;
-  const pkgPath = join(cwd, 'package.json');
-  if (existsSync(pkgPath)) {
-    try { pkg = JSON.parse(readFileSync(pkgPath, 'utf8')); } catch { /* ignore */ }
-  }
-  const allDeps = { ...(pkg?.dependencies ?? {}), ...(pkg?.devDependencies ?? {}) };
-  const testScript = String(pkg?.scripts?.test ?? '');
-  const usesVitest = Boolean(allDeps.vitest) || /\bvitest\b/.test(testScript);
-  const usesTs = existsSync(join(cwd, 'tsconfig.json')) || Boolean(allDeps.typescript);
+  let pkg = {};
+  try { pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) ?? {}; } catch { /* manual setup */ }
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const script = String(pkg.scripts?.test ?? '').trim();
+  const runners = [
+    ['vitest', /(?:^|[\s/])vitest(?=\s|$)/],
+    ['jest', /(?:^|[\s/])(?:jest|react-scripts\s+test)(?=\s|$)/],
+    ['node:test', /(?:^|\s)node\s+(?:-\S+\s+)*--test(?=\s|$)/],
+  ];
+  // Respect the active test command over a leftover dependency. Don't guess for custom scripts.
+  const matches = runners.filter(([name, re]) => script ? re.test(script) : Boolean(deps[name]));
+  const runner = matches.length === 1 ? matches[0][0] : null;
+  const manager = pkg.packageManager?.split?.('@')[0] ||
+    (['pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'].find(file => existsSync(join(cwd, file)))?.split(/[.-]/)[0]);
+  const pm = ['yarn', 'pnpm', 'bun'].includes(manager) ? manager : 'npm';
   return {
-    runner: usesVitest ? 'vitest' : 'node:test',
-    adapterImport: usesVitest ? 'reachgate/vitest' : 'reachgate/node-test',
-    testCommand: pkg?.scripts?.test ? 'npm test' : (usesVitest ? 'npx vitest run' : 'node --test'),
-    usesTs,
+    runner,
+    testCommand: script && !/no test specified/i.test(script) ? `${pm} test` : null,
+    usesTs: existsSync(join(cwd, 'tsconfig.json')) || Boolean(deps.typescript),
   };
 }
 
@@ -375,14 +380,18 @@ function runSetup(cwd, say) {
     copyFileSync(join(ROOT, 'skills', 'reachgate', name), join(skillDest, name));
   }
 
+  const adapter = info.runner === 'node:test'
+    ? 'Use `verifyTest` from `reachgate/node-test`.'
+    : info.runner
+      ? `Use \`createVerifyTest(test)\` from \`reachgate/vitest\` with the project's ${info.runner} test function if it supports ESM.`
+      : 'Identify the local runner first. Use `await assertVerified(...)` from `reachgate` inside an async test if supported.';
   const section = [
-    '## Async & Behavioral Verification (reachgate)',
+    '## Async verification (reachgate)',
     '',
-    `Before finishing changes involving overlapping async work (autosave, retries, cancellation, streaming/Stop, tab/page switches, locks, leases, or concurrent state updates), read \`${skillRelDir}/SKILL.md\` and \`${skillRelDir}/PATTERNS.md\`.`,
-    `- Reuse existing \`${info.runner}\` fixtures via \`${info.adapterImport}\` so \`${info.testCommand}\` retains regression protection permanently.`,
-    '- Verify the **user-visible consequence** (not just a status flag) and confirm the normal action still works.',
-    `- \`${info.testCommand}\` / \`reachgate run\` must pass (exit 3 \`INCOMPLETE\` is never a pass). On \`reachgate diff --base main\`, exit 1 means behavior changed — confirm intentional changes on fixes/features instead of reverting them.`,
-    '- Report confirmed bugs and fixes to the user in plain English (what could have broken, what changed, what was verified, and honest limits).',
+    `For changes where requests, edits, retries, cancellation or streams can overlap, read \`${skillRelDir}/SKILL.md\` and \`${skillRelDir}/PATTERNS.md\`.`,
+    `- Reuse existing fixtures. ${adapter} Confirm the named test actually runs in ${info.testCommand ? `\`${info.testCommand}\`` : 'the project test suite'}.`,
+    '- Keep user actions in their real order. Check what users see or keep, reproduce suspected harm independently when possible and preserve ordinary use.',
+    '- A runner can fail for both a broken check and incomplete verification. Inspect the output. Explain the consequence, what was tested and any gaps in plain English.',
   ].join('\n');
 
   const agentFiles = [];
@@ -392,10 +401,10 @@ function runSetup(cwd, say) {
   if (existsSync(claudeMd)) agentFiles.push(['CLAUDE.md', upsertManagedSection(claudeMd, section)]);
   if (agentFiles.length === 0) agentFiles.push(['AGENTS.md', upsertManagedSection(agentsMd, section)]);
 
-  say(`Detected: ${info.runner}${info.usesTs ? ' (TypeScript)' : ''} · test command: ${info.testCommand}`);
+  say(`Detected: ${info.runner ?? 'runner unknown'}${info.usesTs ? ' (TypeScript)' : ''} · test command: ${info.testCommand ?? 'check project instructions'}`);
   say(`Installed skill: ${skillRelDir}/SKILL.md, ${skillRelDir}/PATTERNS.md`);
   say(`Instructions: ${agentFiles.map(([f, st]) => `${f} (${st})`).join(', ')}`);
-  say('Ready — prompt your coding agent normally; checks will live inside your existing test suite.');
+  say('Guidance installed. Ask your agent for a feature and check which tests actually ran.');
   return EXIT.PASS;
 }
 

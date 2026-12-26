@@ -1,85 +1,78 @@
 ---
 name: reachgate
-description: Verify async, concurrent, streaming, retry, and cancellation workflows in real JS/TS code using reachgate. Use when building or fixing features where requests, timers, saves, uploads, tabs, streams, or tool calls can overlap—so bugs are caught before users hit them and protected permanently in the project's test suite.
+description: Check overlapping async work in JavaScript and TypeScript. Use for saves, requests, streams, cancellation, retries and background work that could affect what a user sees or keeps.
 ---
 
-# reachgate: async & behavioral verification workflow
+# Protect a user action
 
-The user describes what they want to build. **You** determine what could go wrong from the user's perspective. **reachgate** deterministically explores real async timings and faults to prove what actually happens. **The repository's normal test suite** retains what was protected so future changes cannot break it.
+Read the changed code and the closest existing test. Start with the user's request. Keep a small ordinary test when it covers the risk. Use Reachgate when timing or faults create several plausible ways for work to overlap.
 
-## 1. Decide whether reachgate fits
+## Decide what would count as a bug
 
-- **Use reachgate** when an operation waits (`await`, timer, stream chunk, retry) while another action can overlap: edits during autosave, switching tabs/docs, clicking Stop/Cancel, concurrent retries after a timeout, token refresh, or lease expiry.
-- **Keep it simple when it doesn't:** Do not force reachgate onto synchronous functions or cases where a 10-line deterministic unit test already covers the entire risk.
+1. What is the user trying to do? What should they see or keep afterward?
+2. Which actions must happen in order? What can still be in flight? Check disabled buttons, debounce, cancellation, queues and other guards.
+3. What can finish late, twice, or fail **in this application**? Check the real dependency contract. See [PATTERNS.md](PATTERNS.md).
+4. What would disprove your suspicion? Look at reopened text, visible rows, or durable effects. A status flag alone rarely suffices.
+5. What ordinary action must keep working? Check it independently so a fix that simply drops work fails.
+6. Is a product decision genuinely ambiguous? Ask only when it matters, e.g. “Should Stop keep the partial answer?” Resolve test mechanics yourself.
 
-## 2. Investigate before writing a check (6 questions)
+## Exercise the real code
 
-Before writing a check, read the changed flow, the closest existing test, and [`PATTERNS.md`](PATTERNS.md) if the feature matches a common failure class. Answer:
+Reuse the application's tests and fixtures. Wrap only a mocked external boundary. Give requests distinguishable data. Reset fixtures for each run. Never hit live providers. Keep the check near related tests and confirm the normal test command discovers it.
 
-1. **What is the user trying to accomplish?** (e.g. keep their latest document edits)
-2. **Which two actions can actually overlap?** (including retries, cancellation, tab/doc switch, or reconnect)
-3. **What can arrive late, twice, or out of order?** (API replies, stream chunks, timeout retries, cleanup)
-4. **What is the real user-visible harm?** (overwritten edits, wrong feed items, duplicate charge, zombie write after cancel)
-5. **Where is that harm actually observable?** Check what the user sees or retains (e.g. document contents after reopening, displayed tab + articles together) — **not** just a boolean status flag.
-6. **What normal action must still work after the fix?** Always keep a check that ordinary behavior still works (e.g. normal save, normal pagination, normal retry) so a fix cannot pass by breaking the feature.
+`sim.concurrent` may start **any** task first. Keep ordered actions in **one** task. For dependent actions such as Stop after the first chunk, use an actual callback or a promise signalled by that event. For two independent users, separate tasks may be right. Don't assume object key order or use arbitrary sleeps.
 
-> **When to ask the user:** Only ask genuine **product** questions when the desired behavior is ambiguous (e.g. *"When a user clicks Stop mid-answer, should the partial response stay in chat history or disappear?"*). Never ask the user about preemption bounds, schedules, or simulation internals.
-
-## 3. Reuse existing tests and fixtures
-
-- **Put checks inside the project's existing test suite** (`reachgate/vitest` or `reachgate/node-test`) right next to the tests whose fixtures you reuse, so `npm test` protects the behavior automatically on every future change.
-- **Run the real code:** Exercise the actual handler, reducer, controller, or service. Wrap only the mocked external boundary with `sim.fn`, `sim.fetch`, `sim.service`, `sim.store`, or `sim.clock`. Never hit live payment/DB providers and never rebuild a toy copy of the app.
-- **Give overlapping requests distinguishable data:** Make concurrent responses visibly different (e.g. `'personal-page-2'` vs `'global-page-1'`, `'Hello'` vs `'Hello world'`) so stale overwrites cannot hide behind identical mock values.
-- **After fixing a bug:** Re-run fresh exploration (not just a single saved replay — a fix can shift a race to a different interleaving) **and** confirm the normal action still works.
+Example for an editor whose synchronous `edit` starts a background save. Replace the fixture imports with the project's own. Each run starts with an empty document. Reads on reopen bypass the editor cache.
 
 ```js
-// Inside an existing Vitest or node:test file:
-import { verifyTest } from 'reachgate/node-test'; // or: import { createVerifyTest } from 'reachgate/vitest'; const verifyTest = createVerifyTest(test);
+import assert from 'node:assert/strict';
+import { verifyTest } from 'reachgate/node-test';
+import { createEditor, createMemoryApi } from './editor.mjs';
 
-verifyTest('Editor: older autosave cannot overwrite newer edits', async (sim) => {
-  // Reuse the project's real editor + existing mock API, wrapped in 1 line:
-  const saveApi = sim.fn(mockSave, { name: 'save', faults: ['timeout'] });
-  const editor = createEditor({ api: { save: saveApi } });
+verifyTest('Reopening shows the latest edit even when saves overlap', async sim => {
+  const api = createMemoryApi();
+  api.save = sim.fn(api.save.bind(api), { name: 'save' });
+  const editor = createEditor(api);
 
   await sim.concurrent({
-    edit1: () => editor.edit('Hello'),
-    edit2: () => editor.edit('Hello world'),
+    typing() {
+      editor.edit('Hello');
+      editor.edit('Hello world');
+    },
   });
-
-  // Assert the user-visible consequence (what reopening shows), not just a flag:
   assert.equal(await editor.reopen(), 'Hello world');
-  // Confirm normal saving still works (not fixed by disabling saves):
-  sim.expectOutcome(editor.status(), ['saved', 'error']);
+});
+
+verifyTest('A single edit survives reopening', async sim => {
+  const api = createMemoryApi();
+  api.save = sim.fn(api.save.bind(api), { name: 'save' });
+  const editor = createEditor(api);
+  await sim.concurrent({ typing: () => editor.edit('Good morning') });
+  assert.equal(await editor.reopen(), 'Good morning');
 });
 ```
 
-## 4. Interpret verdicts honestly (do NOT blindly chase exit 0 on `diff`)
+If calls return promises, start them in order, then await both together when the UI permits overlap. If the app queues the second operation, preserve its queue. Verify the late delivery really reached the code. A passing check can otherwise miss the intended case.
 
-| Command / Result | Meaning & what to do |
-| --- | --- |
-| `npm test` / `reachgate run` → exit `0` | **PASS** within stated bounds. Required before finishing. |
-| `npm test` / `reachgate run` → exit `1` | **FAIL** — confirmed bug, unhandled background rejection, or unreachable expected outcome. Investigate and fix. |
-| Any command → exit `3` (`INCOMPLETE`) | **Unmeasured** (schedule budget hit, unsettled async call, unwrapped async wait, 0 controlled boundaries, non-deterministic code, or diverged replay). **Never treat exit `3` as a pass** — fix the check boundary or disclose the gap explicitly. |
-| `reachgate diff --base main` → exit `1` | **Behavior changed since `main`.** On a *refactor*, treat as an unintended regression and fix it. On a *bug fix or new feature*, inspect each listed change: confirm intentional changes and investigate unexpected ones — **never revert your fix just to make `diff` exit `0`.** |
+For Vitest or ESM-capable Jest use `import { createVerifyTest } from 'reachgate/vitest'` and `const verifyTest = createVerifyTest(test)` with the runner's own `test`. Or use `await assertVerified(name, fn)` from `reachgate` in an async test. If the runner cannot load ESM, keep an ordinary regression test and disclose the limit. Avoid changing production architecture just to load a test.
 
-## 5. Report to the user in plain English
+## Investigate a failure before changing the app
 
-Lead with what matters to the user, not scheduler terminology. Link the test file or replay below for anyone who wants technical details:
+- Walk the sequence through real application entry points. Could each action happen then? Would the dependency really allow that effect? Did a user lose something?
+- Try the same sequence without the simulator, e.g. delay two native promises and complete the second first. A replay checks repeatability under the same assumptions. It cannot validate those assumptions.
+- If the order is impossible or the mock wrong, fix the check. Describe unresolved suspicions as such. For a confirmed bug, show failure before the fix, rerun fresh exploration afterward and check ordinary use. Keep the test capable of catching the old bug.
 
-1. **What could have gone wrong** (the user-visible consequence, e.g. *"An older autosave could overwrite newer typing"*).
-2. **How it happened** (short 3–6 step story in user terms).
-3. **What changed** (1–2 sentences on the fix).
-4. **What was verified** (overlapping cases + the normal action that still works + that a permanent test now runs in `npm test`).
-5. **Honest limits** (e.g. *"Network replies were simulated; no live database or browser was run"*).
+## Read the result
 
-## Quick API reference
+- **Project test runner** uses its own exit codes. Inspect the named test and error. Both `ReachgateFailureError` and `ReachgateIncompleteError` can make it exit 1. A green runner with a skipped or undiscovered test provides no evidence for that case.
+- **Standalone CLI** uses `reachgate run` for exported checks only. Exit 0 means pass within the tested bounds. Exit 1 calls for investigation, including the possibility of a bad check. Exit 2 means usage error. Exit 3 means incomplete. Repair or disclose gaps such as budget caps, uncontrolled waits or diverged replay.
+- **`reachgate diff --base main`** exit 1 means behavior changed. Inspect the changes, especially on refactors. Preserve intentional fixes. **`reachgate replay`** exit 0 means the failure reproduced.
 
-- `sim.concurrent({ a: () => ..., b: () => ... })` — explore `await` interleavings between overlapping actions (including synchronous actions like `stop()`, `cancel()`, or `edit()`, and fire-and-forget background calls). Start all overlapping actions *inside* `sim.concurrent`, not before it.
-- `sim.fn(fn, { name, faults, key })` / `sim.fetch(fn, { faults, key })` / `sim.service(obj, { faults })` — 2-phase async boundaries (`faults: ['timeout', 'error']`). Note: `'error'` fails *before* calling `fn` (pre-commit), while `'timeout'` calls `fn` first and then rejects (post-commit) — put client-attempt counters outside `sim.fn` and server-effect counters inside it.
-- `sim.stream(iterable, { name, faults })` — wrap any `AsyncIterable` (such as an AI SSE token stream) so each chunk pull is a controlled boundary with distinct per-chunk keys.
-- `sim.store(initial)` — deterministic in-memory KV/state table (`get`, `set`, `delete`, `atomic`, `peek`).
-- `sim.clock.sleep(ms)` / `sim.clock.now()` — instant virtual time (pass `{ captureGlobals: true }` only if production code calls bare `Date.now()` / `setTimeout()`).
-- `sim.choice(label, options)` — exhaustively branch over finite inputs or events.
-- `sim.observe(value)` — record externally visible state (string or plain object/array) for `reachgate diff --base main`.
-- `sim.expectOutcome(actual, allowed)` — require every listed outcome to happen in at least one schedule (prevents fixes that cheat by disabling a path).
-- `reachgate export-test .reachgate/replays/<check>.json` — export a standalone replay regression test (`--format vitest` or `--standalone`).
+Tell the user what could happen, the sequence that triggered it, what changed, which normal and overlapping actions you checked, where the test lives and what remains untested. Use ordinary language.
+
+## API reminders
+
+- `sim.fn(fn, { name, faults, key })`, `sim.fetch(handler)`, `sim.service(mock)` control requests and replies inside `sim.concurrent`. Fault `error` rejects before the effect. Fault `timeout` runs the mock first, then rejects. Count attempts outside and durable effects inside. Model the consequences of each fault separately.
+- `sim.stream(asyncIterable, { name })` controls chunk pulls. `sim.store(initial)` supplies a simulated store. `sim.clock.sleep(ms)` advances virtual time. Global capture is opt-in.
+- `sim.choice(label, options)` explores finite alternatives. `sim.observe(value)` records state for a CLI diff. `sim.expectOutcome(actual, allowed)` requires **every** listed outcome to occur somewhere. Use a normal assertion for membership alone.
+- `reachgate export-test .reachgate/replays/<check>.json` exports a saved CLI failure. Run the full check again after a fix.

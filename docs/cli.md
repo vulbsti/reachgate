@@ -8,7 +8,11 @@ reachgate <command> [options]
 
 ### `reachgate setup`
 
-One-time integration for an existing repository: detects `vitest` vs `node:test` (and TypeScript), installs `SKILL.md` and `PATTERNS.md` into `.claude/skills/reachgate/` (if `.claude/` exists) or `.agents/skills/reachgate/`, and idempotently adds a short `reachgate` section to `AGENTS.md` / `CLAUDE.md`. Does not create toy sample check files.
+Install Reachgate as a dev dependency first. Setup copies the skill and patterns to `.claude/skills/reachgate/` when `.claude/` exists, otherwise to `.agents/skills/reachgate/`. It updates a managed section in existing `AGENTS.md` and `CLAUDE.md` files, creating `AGENTS.md` if neither exists. Rerun after upgrading to refresh the copies. It does not change dependencies, add tests or run the suite.
+
+Setup looks at the local test script for Vitest, Jest (including react-scripts) or `node --test`. A single recognized dependency is a hint when the script is absent. Unknown or mixed runners require checking the local instructions. Jest must be able to load ESM for `createVerifyTest(test)` from `reachgate/vitest`. An asynchronous test can also call `await assertVerified(...)` from `reachgate`.
+
+A test runner uses **its own** exit codes. Both `ReachgateFailureError` and `ReachgateIncompleteError` may give exit 1. Inspect the named test and confirm it ran. The CLI codes below apply to standalone commands.
 
 ### `reachgate run [file]`
 
@@ -76,6 +80,6 @@ Scaffolds `reachgate.checks.mjs` (or `reachgate.checks.ts` with `--ts`) and `rea
 | Code | Verdict | Meaning |
 | --- | --- | --- |
 | `0` | `PASS` | All checks passed within stated bounds (or `replay` reproduced the failure) |
-| `1` | `FAIL` | Bug found, expected outcome unreachable, or behavioral regression in `diff` (or `replay` did not reproduce) |
+| `1` | `FAIL` | Failed check, expected outcome unreachable, or behavioral regression in `diff` (or `replay` did not reproduce) |
 | `2` | `USAGE` | Invalid flag, unknown command, or missing config/file |
 | `3` | `INCOMPLETE` | Budget hit (`maxSchedules`), abandoned unsettled async call, non-deterministic code, replay diverged, or load error |

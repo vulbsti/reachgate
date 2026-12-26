@@ -1,14 +1,16 @@
 # reachgate
 
-**Compiler-style async race, fault, and behavioral diff verifier for JavaScript & TypeScript.**
+**Check what happens when asynchronous work finishes in the wrong order in JavaScript and TypeScript.**
 
-Drop a 15-line `verify()` check straight into **Vitest** or **`node:test`** (or run the CLI). `reachgate` systematically explores concurrent `await` orderings, virtual clock expirations, and post-effect network timeouts on your real async code—giving you a plain-English play-by-play when something breaks, an honest coverage receipt when it passes, a git-native PR behavioral diff, and a 1-click standalone regression test.
+You ask an agent to add autosave. The ordinary test saves one edit and reopens it. What if a second edit saves while the first is still on its way? Reachgate can try both delivery orders on your real editor with a controlled save API. A test that reads the stored text can then catch lost work on future changes.
+
+The agent or developer has to identify what should happen, wrap the relevant boundary and assert the consequence. Reachgate explores the timings and faults you expose. It cannot infer the product rule or verify a live service from a mock.
 
 - **Zero formal-verification jargon.** Write normal async tests with `sim.concurrent`, `sim.store`, `sim.service`, `sim.fn`, and `sim.clock`. No separate DSL, no `affordances`, no state-abstraction boilerplate.
 - **Catches real async & distributed bugs.** Two-phase service yields pause both *before* a remote call runs and *after* its side effect happens (before the reply reaches the caller), exposing TOCTOU races, retry-after-timeout double charges, stale reconnect replies, deadlocks, and lease-expiry bugs.
 - **Honest 3-state verdicts (`PASS` / `FAIL` / `INCOMPLETE`).** Zero speculative pruning that could silently skip bugs. If a schedule budget cuts exploration short or an async call is left permanently unsettled, `reachgate` reports `INCOMPLETE` (exit 3)—never a false green `PASS`.
 - **Behavioral PR diff without baseline merge conflicts.** `reachgate diff --base main` checks out `main` in a temporary worktree, compares both reachable outcomes (replaying `main`'s winning schedules before blaming) and **sequence → observation** equivalence—catching subtle regressions even when no bug-specific assertion was written.
-- **Executable regression tests & visual trace viewer.** Every confirmed failure writes a self-contained `.reachgate/trace.html` swimlane timeline and exports to a runnable `node:test` or Vitest regression test via `reachgate export-test` (or a zero-`reachgate` Promise-gate scaffold with `--standalone`).
+- **Executable regression tests & visual trace viewer.** A standalone CLI run with a failing check writes a self-contained `.reachgate/trace.html` swimlane timeline and exports to a runnable `node:test` or Vitest regression test via `reachgate export-test` (or a zero-`reachgate` Promise-gate scaffold with `--standalone`).
 - **Zero runtime dependencies.** Plain Node.js ESM (`>=20`, native `.ts` on Node `22.6+`), complete TypeScript definitions in [`index.d.ts`](index.d.ts).
 
 ## Install & 1-command setup
@@ -18,11 +20,11 @@ npm install -D github:vulbsti/reachgate
 npx reachgate setup
 ```
 
-`reachgate setup` detects your test runner (`vitest` or `node:test`), installs the verification skill and common async failure patterns (`SKILL.md` + `PATTERNS.md`), and adds concise verification guidance to `AGENTS.md` / `CLAUDE.md` — without cluttering your repo with toy demo files.
+Setup installs the [agent instructions](skills/reachgate/SKILL.md) and [ten patterns](skills/reachgate/PATTERNS.md), then updates a managed section in `AGENTS.md` or `CLAUDE.md`. It recognizes common Vitest, Jest and `node:test` commands and leaves ambiguous runners open. No sample app or tests are added.
 
-After setup, you prompt your coding agent normally (e.g. *"Add autosave to the editor"*). The agent identifies what could go wrong from the user's perspective, reuses your existing test fixtures with `reachgate`, confirms both the fix and normal behavior, and leaves a permanent regression check inside `npm test`.
+Now ask for the feature in your own words, e.g. *“Add autosave to the editor.”* Look for the consequence the agent checked, an ordinary save that still works and a named test that runs with your suite. Your test runner owns its exit codes. Inspect failures for a broken expectation or incomplete verification.
 
-## Quickstart (15 lines inside Vitest or `node:test`)
+## Quickstart with an existing checkout fixture
 
 ```ts
 import assert from 'node:assert/strict';
@@ -113,7 +115,7 @@ reachgate init [--ts]                       # scaffold a standalone starter chec
 | Code | Meaning |
 | --- | --- |
 | `0` | `PASS`: all checks passed within stated bounds (for `replay`: failure reproduced) |
-| `1` | `FAIL`: bug found, expected outcome never reached, or behavioral regression in `diff` (for `replay`: no longer fails) |
+| `1` | `FAIL`: check failed, expected outcome never reached, or behavioral regression in `diff` (for `replay`: no longer fails) |
 | `2` | `USAGE`: invalid arguments or missing config |
 | `3` | `INCOMPLETE`: budget hit, unsettled async call, non-deterministic code, or semantic replay diverged |
 
@@ -136,12 +138,9 @@ Full benchmark table and machine details: [docs/benchmarks.md](docs/benchmarks.m
 
 `reachgate` ships a verification judgment skill and 10-pattern async failure playbook in [`skills/reachgate/SKILL.md`](skills/reachgate/SKILL.md) and [`skills/reachgate/PATTERNS.md`](skills/reachgate/PATTERNS.md).
 
-Run `npx reachgate setup` once to install them into your repo and wire `AGENTS.md` / `CLAUDE.md`, or add manually:
+Keep user input in its actual order. Independent tasks in `sim.concurrent` can start in either order. Put successive edits in one task, then let the saves race. Check stored text independently of the editor's success flag. A failing assertion can also mean the mock or check was wrong.
 
-```markdown
-## Async & Behavioral Verification (reachgate)
-Before finishing async/state/streaming/retry/cancel changes, reuse existing test fixtures via `reachgate/vitest` or `reachgate/node-test` to verify user-visible consequences and confirm normal paths still work. `npm test` / `reachgate run` must pass (exit 3 `INCOMPLETE` is never a pass). On `reachgate diff --base main`, exit 1 means behavior changed — confirm intentional changes on fixes/features instead of reverting them.
-```
+See the [original adoption pilot and its limitations](docs/evaluation/pilot/).
 
 ## Honest limits
 

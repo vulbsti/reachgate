@@ -209,11 +209,13 @@ export class LoadError extends Error {
   usage: boolean;
 }
 
+/** Standalone CLI exit codes. Project test runners interpret thrown errors themselves. */
 export const EXIT: { readonly PASS: 0; readonly FAIL: 1; readonly USAGE: 2; readonly INCOMPLETE: 3 };
 export const EXPLORE_DEFAULTS: Required<Pick<VerifyOptions, 'maxPreemptions' | 'maxSchedules' | 'maxFaultsPerRun' | 'seed' | 'captureGlobals' | 'coverage' | 'shrink' | 'shrinkTasks' | 'verifyDeterminism' | 'checkMissingOutcomes'>>;
 export const SNAPSHOT_FORMAT: 2;
 
 export function verify(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
+/** Throws ReachgateFailureError or ReachgateIncompleteError for non-passing checks. */
 export function assertVerified(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): Promise<VerifyResult>;
 export function defineCheck(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): CheckDescriptor;
 export function defineSuite(checks: CheckDescriptor[] | Record<string, ((sim: SimHandle) => Promise<void> | void) | CheckDescriptor>): CheckDescriptor[];
@@ -229,5 +231,7 @@ export function decodeSchedule(token: string): SemanticSchedule;
 export function formatResult(name: string, result: VerifyResult): string;
 export function formatDiff(name: string, diff: BehavioralDiff): string;
 export function diagnoseFailure(run: VerifyFailure['run']): string | null;
+/** Import from reachgate/node-test. */
 export function verifyTest(name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions): any;
+/** Import from reachgate/vitest and pass Vitest or ESM-capable Jest test. */
 export function createVerifyTest(runnerTest: (name: string, fn: () => Promise<void>) => any): (name: string, fn: (sim: SimHandle) => Promise<void> | void, options?: VerifyOptions) => any;
